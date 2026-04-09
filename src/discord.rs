@@ -9,14 +9,16 @@ use image::ImageReader;
 use std::io::Cursor;
 use std::sync::LazyLock;
 use serenity::async_trait;
-use serenity::model::channel::{Message, ReactionType};
+use serenity::model::channel::{Attachment, Message, ReactionType};
 use serenity::model::gateway::Ready;
 use serenity::model::id::{ChannelId, MessageId};
 use serenity::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
+use tokio::process::Command;
 use tokio::sync::watch;
-use tracing::{debug, error, info};
+use tokio::time::timeout;
+use tracing::{debug, error, info, warn};
 
 /// Reusable HTTP client for downloading Discord attachments.
 /// Built once with a 30s timeout and rustls TLS (no native-tls deps).
@@ -89,16 +91,19 @@ impl EventHandler for Handler {
             return;
         }
 
-        let prompt = if is_mentioned {
+        let prompt_raw = if is_mentioned {
             strip_mention(&msg.content)
         } else {
             msg.content.trim().to_string()
         };
+        let has_attachments = !msg.attachments.is_empty();
 
         // No text and no image attachments → skip to avoid wasting session slots
-        if prompt.is_empty() && msg.attachments.is_empty() {
+        if prompt_raw.is_empty() && !has_attachments {
             return;
         }
+
+        let prompt = expand_special_aliases(&prompt_raw);
 
         // Build content blocks: text + image attachments
         let mut content_blocks = vec![];
@@ -117,7 +122,7 @@ impl EventHandler for Handler {
             "is_bot": msg.author.bot,
         });
         let prompt_with_sender = format!(
-            "<sender_context>\n{}\n</sender_context>\n\n{}",
+            "<sender_context>\n{}\n</sender_context>\n\n<shared_memory>\nShared long-term memory: /Users/weiming/workspace/MEMORY.md (symlink to canonical)\nShared daily memory directory: /Users/weiming/workspace/memory/ (symlink to canonical)\nWhen asked to remember/update context, write to those files (append for daily notes, curate for long-term memory).\n</shared_memory>\n\n{}", 
             serde_json::to_string(&sender_ctx).unwrap(),
             prompt
         );
@@ -181,6 +186,78 @@ impl EventHandler for Handler {
             }
         };
 
+        // Fast-path: host shell (bypass Cursor ACP Terminal — avoids `outcome` undefined bugs).
+        //
+        // - Explicit: `!sh <command>` (any whitespace after `!sh`; case-insensitive)
+        // - Implicit: e.g. `請執行 launchctl list | head` or a line that starts with a known shell utility
+        if let Some((cmd, via)) = resolve_host_shell_bypass(&prompt_raw, &prompt) {
+            let cmd = cmd.trim();
+            if cmd.is_empty() {
+                let _ = edit(&ctx, thread_channel, thinking_msg.id, "⚠️ 用法：`!sh <command>`").await;
+                return;
+            }
+
+            info!(len = cmd.len(), %via, "host shell bypass");
+
+            // Run through bash so pipes/redirects work.
+            let fut = Command::new("/bin/bash")
+                .arg("-lc")
+                .arg(cmd)
+                .current_dir("/Users/weiming/workspace/openab/deploy-multi")
+                .output();
+
+            let out = match timeout(std::time::Duration::from_secs(15), fut).await {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => {
+                    let _ = edit(
+                        &ctx,
+                        thread_channel,
+                        thinking_msg.id,
+                        &format!("⚠️ host shell 執行失敗（{via}）：{e}"),
+                    )
+                    .await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = edit(
+                        &ctx,
+                        thread_channel,
+                        thinking_msg.id,
+                        &format!("⚠️ host shell 執行逾時（15s）（{via}）"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let mut text = String::new();
+            if !out.stdout.is_empty() {
+                text.push_str(&String::from_utf8_lossy(&out.stdout));
+            }
+            if !out.stderr.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            if text.trim().is_empty() {
+                text = "(no output)".to_string();
+            }
+
+            let mut body = format!(
+                "✅ host shell（{via}）exit_code={}\n\n```{}\n```",
+                out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
+                text.trim_end()
+            );
+            if body.len() > 1900 {
+                body.truncate(1900);
+                body.push_str("\n…(truncated)\n…\n```");
+            }
+
+            let _ = edit(&ctx, thread_channel, thinking_msg.id, &body).await;
+            return;
+        }
+
         let thread_key = thread_id.to_string();
         if let Err(e) = self.pool.get_or_create(&thread_key).await {
             let msg = format_user_error(&e.to_string());
@@ -199,6 +276,20 @@ impl EventHandler for Handler {
             self.reactions_config.timing.clone(),
         ));
         reactions.set_queued().await;
+
+        // Download non-image attachments to local temp dir and append file paths
+        // to the text content block so the agent can access them by path.
+        // (Image attachments are already handled above as base64 content blocks.)
+        if has_attachments {
+            let attachment_lines = download_attachments(&msg.attachments, &thread_key).await;
+            if !attachment_lines.is_empty() {
+                let suffix = format!("\n\nAttached files:\n{}", attachment_lines.join("\n"));
+                // Update the first text content block to include attachment paths
+                if let Some(ContentBlock::Text { text }) = content_blocks.first_mut() {
+                    text.push_str(&suffix);
+                }
+            }
+        }
 
         // Stream prompt with live edits (pass content blocks instead of just text)
         let result = stream_prompt(
@@ -661,6 +752,239 @@ fn strip_mention(content: &str) -> String {
     MENTION_RE.replace_all(content, "").trim().to_string()
 }
 
+fn trim_leading_invisibles(s: &str) -> &str {
+    s.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{200B}' // zero-width space
+                | '\u{200C}' // zero-width non-joiner
+                | '\u{200D}' // zero-width joiner
+                | '\u{FEFF}' // BOM / zero-width no-break space
+            )
+    })
+}
+
+/// Parse `!sh …` / `!SH …` with flexible whitespace after the prefix (Discord clients may vary).
+fn parse_sh_bypass_command(text: &str) -> Option<&str> {
+    let t = trim_leading_invisibles(text);
+    let lower = t.to_ascii_lowercase();
+    const PREFIX: &str = "!sh";
+    if !lower.starts_with(PREFIX) {
+        return None;
+    }
+    let cmd = t[PREFIX.len()..].trim_start();
+    if cmd.is_empty() {
+        None
+    } else {
+        Some(cmd)
+    }
+}
+
+fn resolve_host_shell_bypass<'a>(prompt_raw: &'a str, prompt: &'a str) -> Option<(&'a str, &'static str)> {
+    if let Some(cmd) = parse_sh_bypass_command(prompt_raw).or_else(|| parse_sh_bypass_command(prompt)) {
+        return Some((cmd, "!sh"));
+    }
+    if let Some(cmd) = parse_implicit_shell_command(prompt_raw).or_else(|| parse_implicit_shell_command(prompt)) {
+        return Some((cmd, "implicit"));
+    }
+    None
+}
+
+/// Natural-language requests like `請執行 launchctl list | head` (first line only).
+fn parse_implicit_shell_command(text: &str) -> Option<&str> {
+    let line = trim_leading_invisibles(text.lines().next()?);
+    if line.is_empty() {
+        return None;
+    }
+
+    const ZH_PREFIXES: &[&str] = &[
+        "請幫我執行",
+        "幫我執行",
+        "替我執行",
+        "請執行",
+        "幫我跑一下",
+        "幫我跑",
+        "請跑",
+        "跑一下",
+        "執行",
+    ];
+
+    let mut stripped: Option<&str> = None;
+    for &p in ZH_PREFIXES {
+        if let Some(s) = line.strip_prefix(p) {
+            stripped = Some(s.trim_start());
+            break;
+        }
+    }
+
+    let rest = if let Some(s) = stripped {
+        s
+    } else {
+        strip_prefix_ci(line, "execute ")
+            .or_else(|| strip_prefix_ci(line, "exec "))
+            .or_else(|| strip_prefix_ci(line, "run "))?
+    };
+
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let first = first_shell_token(rest)?;
+    if looks_like_shell_command(first) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let n = prefix.len();
+    let head = s.get(..n)?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(s.get(n..)?.trim_start())
+    } else {
+        None
+    }
+}
+
+/// First token that is not a leading `VAR=value` assignment.
+fn first_shell_token(line: &str) -> Option<&str> {
+    for tok in line.split_whitespace() {
+        if assignment_prefix_token(tok) {
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
+fn assignment_prefix_token(tok: &str) -> bool {
+    let (key, has_eq_val) = match tok.split_once('=') {
+        Some((k, _)) => (k, true),
+        None => (tok, false),
+    };
+    if !has_eq_val {
+        return false;
+    }
+    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn looks_like_shell_command(cmd: &str) -> bool {
+    if cmd.starts_with('/') || cmd.starts_with("./") || cmd.starts_with("../") {
+        return true;
+    }
+    const KNOWN: &[&str] = &[
+        "launchctl",
+        "ps",
+        "ls",
+        "lsof",
+        "top",
+        "htop",
+        "df",
+        "du",
+        "mount",
+        "sysctl",
+        "defaults",
+        "diskutil",
+        "networksetup",
+        "scutil",
+        "log",
+        "tail",
+        "head",
+        "cat",
+        "grep",
+        "find",
+        "kill",
+        "killall",
+        "open",
+        "osascript",
+        "pgrep",
+        "pkill",
+        "pwd",
+        "whoami",
+        "id",
+        "env",
+        "printenv",
+        "system_profiler",
+        "sw_vers",
+        "uname",
+        "uptime",
+        "which",
+        "wc",
+        "sort",
+        "uniq",
+        "awk",
+        "sed",
+        "cut",
+        "xargs",
+        "brew",
+        "cargo",
+        "git",
+        "echo",
+        "printf",
+        "mkdir",
+        "rmdir",
+        "mv",
+        "cp",
+        "rm",
+        "chmod",
+        "chown",
+        "touch",
+        "curl",
+        "wget",
+        "ping",
+        "dig",
+        "nslookup",
+        "traceroute",
+        "netstat",
+        "ifconfig",
+        "ssh",
+        "scp",
+        "rsync",
+        "tar",
+        "gzip",
+        "gunzip",
+        "zip",
+        "unzip",
+        "jq",
+        "python",
+        "python3",
+        "node",
+        "npm",
+        "pnpm",
+        "yarn",
+        "ruby",
+        "perl",
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
+        "sqlite3",
+        "sudo",
+        "doas",
+    ];
+    KNOWN.iter().any(|&k| cmd == k)
+}
+
+fn expand_special_aliases(prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if let Some(rest) = trimmed.strip_prefix("/playground") {
+        let user_request = rest.trim();
+        let req = if user_request.is_empty() {
+            "(no extra details provided)"
+        } else {
+            user_request
+        };
+        return format!(
+            "Use the official Claude Playground skill semantics for this task. Read and follow: /Users/weiming/.claude/plugins/cache/claude-plugins-official/playground/unknown/skills/playground/SKILL.md . Templates are in: /Users/weiming/.claude/plugins/cache/claude-plugins-official/playground/unknown/skills/playground/templates/ . Produce a self-contained single HTML playground (interactive controls + live preview + generated prompt output with copy button) and explain how to use it. User request: {}",
+            req
+        );
+    }
+    prompt.to_string()
+}
+
 fn shorten_thread_name(prompt: &str) -> String {
     // Shorten GitHub URLs: https://github.com/owner/repo/issues/123 → owner/repo#123
     let re = regex::Regex::new(r"https?://github\.com/([^/]+/[^/]+)/(issues|pull)/(\d+)").unwrap();
@@ -696,6 +1020,64 @@ async fn get_or_create_thread(ctx: &Context, msg: &Message, prompt: &str) -> any
     Ok(thread.id.get())
 }
 
+/// Max file size for attachment downloads (25 MB).
+const MAX_ATTACHMENT_SIZE: u64 = 25 * 1024 * 1024;
+/// Max number of attachments to download per message.
+const MAX_ATTACHMENTS: usize = 5;
+
+/// Download Discord message attachments to a local temp directory.
+///
+/// Returns a list of human-readable lines describing each downloaded file,
+/// e.g. `- /tmp/openab_attachments/123456/paper.pdf (application/pdf, 2.3 MB)`.
+/// On download failure the original Discord CDN URL is included as a fallback.
+async fn download_attachments(attachments: &[Attachment], thread_id: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let download_dir = format!("/tmp/openab_attachments/{}", thread_id);
+
+    for (i, att) in attachments.iter().enumerate() {
+        if i >= MAX_ATTACHMENTS {
+            lines.push(format!("- (skipped {} more attachments, limit is {})", attachments.len() - i, MAX_ATTACHMENTS));
+            break;
+        }
+        if u64::from(att.size) > MAX_ATTACHMENT_SIZE {
+            warn!(filename = %att.filename, size = att.size, "attachment too large, skipping");
+            lines.push(format!("- {} (SKIPPED: {:.1} MB exceeds 25 MB limit)", att.filename, att.size as f64 / 1_048_576.0));
+            continue;
+        }
+
+        // Sanitize filename: keep only alphanumeric, dots, hyphens, underscores
+        let safe_name: String = att.filename.chars()
+            .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+
+        let file_path = format!("{}/{}", download_dir, safe_name);
+
+        match download_file(&att.url, &download_dir, &file_path).await {
+            Ok(()) => {
+                let content_type = att.content_type.as_deref().unwrap_or("unknown");
+                let size_mb = att.size as f64 / 1_048_576.0;
+                info!(filename = %safe_name, content_type, size_mb, "attachment downloaded");
+                lines.push(format!("- {} ({}, {:.1} MB)", file_path, content_type, size_mb));
+            }
+            Err(e) => {
+                warn!(filename = %att.filename, error = %e, "attachment download failed, using URL fallback");
+                let content_type = att.content_type.as_deref().unwrap_or("unknown");
+                let size_mb = att.size as f64 / 1_048_576.0;
+                lines.push(format!("- URL: {} ({}, {:.1} MB) [download failed: {}]", att.url, content_type, size_mb, e));
+            }
+        }
+    }
+
+    lines
+}
+
+/// Download a single file from a URL to a local path.
+async fn download_file(url: &str, dir: &str, path: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let bytes = reqwest::get(url).await?.bytes().await?;
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

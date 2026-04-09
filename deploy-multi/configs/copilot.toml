@@ -1,0 +1,16 @@
+[discord]
+bot_token = "${DISCORD_TOKEN_COPILOT}"
+allowed_channels = ["${CHANNEL_COPILOT}"]
+
+[agent]
+command = "/Users/weiming/.nvm/versions/node/v24.13.0/bin/copilot"
+args = ["--acp", "--yolo"]
+working_dir = "${AGENT_WORKDIR}"
+
+[pool]
+max_sessions = 10
+session_ttl_hours = 24
+
+[reactions]
+enabled = true
+remove_after_reply = false

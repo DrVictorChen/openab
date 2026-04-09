@@ -1,0 +1,7 @@
+[2m2026-04-09T15:19:24.776895Z[0m [32m INFO[0m [2mopenab[0m[2m:[0m config loaded [3magent_cmd[0m[2m=[0m/Users/weiming/.nvm/versions/node/v24.13.0/bin/npx [3mpool_max[0m[2m=[0m10 [3mchannels[0m[2m=[0m["1490975024583016578"] [3mreactions[0m[2m=[0mtrue
+[2m2026-04-09T15:19:24.843209Z[0m [32m INFO[0m [2mopenab[0m[2m:[0m starting discord bot
+[2m2026-04-09T15:19:25.545172Z[0m [32m INFO[0m [2mopenab::discord[0m[2m:[0m discord bot connected [3muser[0m[2m=[0mDC-克勞德
+[2m2026-04-09T15:41:16.683709Z[0m [32m INFO[0m [2mopenab::acp::connection[0m[2m:[0m spawning agent [3mcmd[0m[2m=[0m"/Users/weiming/.nvm/versions/node/v24.13.0/bin/npx" [3margs[0m[2m=[0m["-y", "@agentclientprotocol/claude-agent-acp"] [3mcwd[0m[2m=[0m"/Users/weiming/workspace"
+[2m2026-04-09T15:41:19.059695Z[0m [32m INFO[0m [2mopenab::acp::connection[0m[2m:[0m initialized [3magent[0m[2m=[0m"@agentclientprotocol/claude-agent-acp"
+[2m2026-04-09T15:41:21.756542Z[0m [32m INFO[0m [2mopenab::acp::connection[0m[2m:[0m session created [3msession_id[0m[2m=[0m89b9d6bd-cdbd-425c-a540-19453191d131
+[2m2026-04-09T15:41:37.087572Z[0m [32m INFO[0m [2mopenab::discord[0m[2m:[0m attachment downloaded [3mfilename[0m[2m=[0mschutt2012.pdf [3mcontent_type[0m[2m=[0m"application/pdf" [3msize_mb[0m[2m=[0m0.11124610900878906

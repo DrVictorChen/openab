@@ -1,0 +1,13 @@
+
+thread 'tokio-rt-worker' (8905861) panicked at src/discord.rs:503:25:
+byte index 8 is not a char boundary; it is inside '讀' (bytes 6..9) of `你能讀到openclaw 或是其他agent共用記憶嗎`
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'tokio-rt-worker' (8905853) panicked at src/discord.rs:503:25:
+byte index 8 is not a char boundary; it is inside '讀' (bytes 6..9) of `你能讀到openclaw 或是其他agent共用記憶嗎`
+
+thread 'tokio-rt-worker' (8905853) panicked at src/discord.rs:503:25:
+byte index 8 is not a char boundary; it is inside '啊' (bytes 6..9) of `回我啊`
+
+thread 'tokio-rt-worker' (8905853) panicked at src/discord.rs:503:25:
+byte index 8 is not a char boundary; it is inside '在' (bytes 6..9) of `你現在是什麼model`

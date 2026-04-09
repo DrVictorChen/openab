@@ -1,0 +1,8 @@
+[2m2026-04-09T15:19:24.776890Z[0m [32m INFO[0m [2mopenab[0m[2m:[0m config loaded [3magent_cmd[0m[2m=[0m/Users/weiming/.local/bin/agent [3mpool_max[0m[2m=[0m10 [3mchannels[0m[2m=[0m["1490975011371221113"] [3mreactions[0m[2m=[0mtrue
+[2m2026-04-09T15:19:24.840027Z[0m [32m INFO[0m [2mopenab[0m[2m:[0m starting discord bot
+[2m2026-04-09T15:19:26.592873Z[0m [32m INFO[0m [2mopenab::discord[0m[2m:[0m discord bot connected [3muser[0m[2m=[0mDC-Cursor
+[2m2026-04-09T15:31:36.966870Z[0m [32m INFO[0m [2mopenab::acp::connection[0m[2m:[0m spawning agent [3mcmd[0m[2m=[0m"/Users/weiming/.local/bin/agent" [3margs[0m[2m=[0m["--yolo", "--sandbox", "disabled", "acp"] [3mcwd[0m[2m=[0m"/Users/weiming/workspace"
+[2m2026-04-09T15:31:37.538691Z[0m [32m INFO[0m [2mopenab::acp::connection[0m[2m:[0m initialized [3magent[0m[2m=[0m"unknown"
+[2m2026-04-09T15:31:40.037884Z[0m [32m INFO[0m [2mopenab::acp::connection[0m[2m:[0m session created [3msession_id[0m[2m=[0m0a2ff079-33a0-4626-9506-af32c4d3d082
+[2m2026-04-09T15:32:37.764480Z[0m [32m INFO[0m [2mopenab::discord[0m[2m:[0m attachment downloaded [3mfilename[0m[2m=[0mflorescu2012.pdf [3mcontent_type[0m[2m=[0m"application/pdf" [3msize_mb[0m[2m=[0m0.09331226348876953
+[2m2026-04-09T15:32:41.446862Z[0m [32m INFO[0m [2mopenab::acp::connection[0m[2m:[0m auto-allow permission [3mtitle[0m[2m=[0m"`ls -la \"/Users/weiming/Library/Mobile Documents/iCloud~md~obsidian/Documents/Jarvis/醫學\" 2>/dev/null | head -40`"

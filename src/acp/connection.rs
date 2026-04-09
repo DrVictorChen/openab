@@ -173,6 +173,10 @@ impl AcpConnection {
                     debug!(line = line.trim(), "acp_recv");
 
                     // Auto-reply session/request_permission
+                    // Pick the first "allow_always" option from the request; fall back to
+                    // first "allow_once", then the very first option. This handles different
+                    // ACP agents that use different optionId conventions (e.g. "allow_always"
+                    // vs "allow-always").
                     if msg.method.as_deref() == Some("session/request_permission") {
                         if let Some(id) = msg.id {
                             let title = msg
