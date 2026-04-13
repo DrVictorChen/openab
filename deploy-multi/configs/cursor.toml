@@ -9,6 +9,13 @@ command = "/Users/weiming/.local/bin/agent"
 args = ["--yolo", "--sandbox", "disabled", "acp"]
 working_dir = "${AGENT_WORKDIR}"
 
+# Cursor CLI often embeds ANSI color codes in ACP text chunks; Discord shows them as garbage.
+[agent.env]
+NO_COLOR = "1"
+FORCE_COLOR = "0"
+CLICOLOR = "0"
+TERM = "dumb"
+
 [pool]
 max_sessions = 10
 session_ttl_hours = 24

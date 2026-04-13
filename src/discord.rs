@@ -597,7 +597,7 @@ async fn stream_prompt(
                                 got_first_text = true;
                                 // Reaction: back to thinking after tools
                             }
-                            text_buf.push_str(&t);
+                            text_buf.push_str(&format::strip_ansi(&t));
                             let _ = buf_tx.send(compose_display(&tool_lines, &text_buf));
                         }
                         AcpEvent::Thinking => {
