@@ -183,149 +183,6 @@ pub fn is_audio_mime(mime: &str) -> bool {
     mime.starts_with("audio/")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_png(width: u32, height: u32) -> Vec<u8> {
-        let img = image::RgbImage::new(width, height);
-        let mut buf = Cursor::new(Vec::new());
-        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
-        buf.into_inner()
-    }
-
-    #[test]
-    fn large_image_resized_to_max_dimension() {
-        let png = make_png(3000, 2000);
-        let (compressed, mime) = resize_and_compress(&png).unwrap();
-
-        assert_eq!(mime, "image/jpeg");
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert!(result.width() <= IMAGE_MAX_DIMENSION_PX);
-        assert!(result.height() <= IMAGE_MAX_DIMENSION_PX);
-    }
-
-    #[test]
-    fn small_image_keeps_original_dimensions() {
-        let png = make_png(800, 600);
-        let (compressed, mime) = resize_and_compress(&png).unwrap();
-
-        assert_eq!(mime, "image/jpeg");
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert_eq!(result.width(), 800);
-        assert_eq!(result.height(), 600);
-    }
-
-    #[test]
-    fn landscape_image_respects_aspect_ratio() {
-        let png = make_png(4000, 2000);
-        let (compressed, _) = resize_and_compress(&png).unwrap();
-
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert_eq!(result.width(), 1200);
-        assert_eq!(result.height(), 600);
-    }
-
-    #[test]
-    fn portrait_image_respects_aspect_ratio() {
-        let png = make_png(2000, 4000);
-        let (compressed, _) = resize_and_compress(&png).unwrap();
-
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert_eq!(result.width(), 600);
-        assert_eq!(result.height(), 1200);
-    }
-
-    #[test]
-    fn compressed_output_is_smaller_than_original() {
-        let png = make_png(3000, 2000);
-        let (compressed, _) = resize_and_compress(&png).unwrap();
-
-        assert!(compressed.len() < png.len(), "compressed {} should be < original {}", compressed.len(), png.len());
-    }
-
-    #[test]
-    fn gif_passes_through_unchanged() {
-        let gif: Vec<u8> = vec![
-            0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
-            0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-            0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
-            0x02, 0x02, 0x44, 0x01, 0x00,
-            0x3B,
-        ];
-        let (output, mime) = resize_and_compress(&gif).unwrap();
-
-        assert_eq!(mime, "image/gif");
-        assert_eq!(output, gif);
-    }
-
-    #[test]
-    fn invalid_data_returns_error() {
-        let garbage = vec![0x00, 0x01, 0x02, 0x03];
-        assert!(resize_and_compress(&garbage).is_err());
-    }
-
-    #[test]
-    fn outbound_extracts_tmp_file() {
-        let path = "/tmp/openab_test_outbound.png";
-        std::fs::write(path, b"fake png data").unwrap();
-        let text = "Here is a screenshot:\n![screenshot](/tmp/openab_test_outbound.png)\nDone.";
-        let (cleaned, attachments) = extract_outbound_attachments(text);
-        assert_eq!(attachments.len(), 1);
-        let expected = std::fs::canonicalize(path).unwrap();
-        assert_eq!(attachments[0], expected);
-        assert!(!cleaned.contains("openab_test_outbound"));
-        assert!(cleaned.contains("Here is a screenshot:"));
-        assert!(cleaned.contains("Done."));
-        std::fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn outbound_blocks_non_allowlisted_path() {
-        let text = "![secret](/etc/passwd)";
-        let (cleaned, attachments) = extract_outbound_attachments(text);
-        assert!(attachments.is_empty());
-        // Blocked markers stay in text (not stripped).
-        assert!(cleaned.contains("/etc/passwd"));
-    }
-
-    #[test]
-    fn outbound_blocks_symlink_escape() {
-        // A symlink INSIDE /tmp pointing OUTSIDE the allowlist must be blocked.
-        let link = "/tmp/openab_test_symlink_escape.png";
-        let _ = std::fs::remove_file(link);
-        std::os::unix::fs::symlink("/etc/hosts", link).unwrap();
-        let text = format!("![escape]({link})");
-        let (_, attachments) = extract_outbound_attachments(&text);
-        assert!(
-            attachments.is_empty(),
-            "symlink escaping /tmp must be blocked (got {:?})",
-            attachments
-        );
-        std::fs::remove_file(link).ok();
-    }
-
-    #[test]
-    fn outbound_blocks_path_traversal() {
-        let text = "![gotcha](/tmp/../etc/hosts)";
-        let (_, attachments) = extract_outbound_attachments(text);
-        assert!(attachments.is_empty(), "/tmp/../ must be blocked");
-    }
-
-    #[test]
-    fn outbound_strips_multiple_markers() {
-        let a = "/tmp/openab_test_mult_a.png";
-        let b = "/tmp/openab_test_mult_b.png";
-        std::fs::write(a, b"a").unwrap();
-        std::fs::write(b, b"b").unwrap();
-        let text = format!("one ![a]({a}) two ![b]({b}) three");
-        let (cleaned, atts) = extract_outbound_attachments(&text);
-        assert_eq!(atts.len(), 2);
-        assert!(!cleaned.contains("openab_test_mult"));
-        std::fs::remove_file(a).ok();
-        std::fs::remove_file(b).ok();
-    }
-}
 
 // --- Non-media attachment downloads ---
 
@@ -511,4 +368,148 @@ pub fn extract_outbound_attachments(text: &str) -> (String, Vec<PathBuf>) {
         cleaned = cleaned.replace("\n\n\n", "\n\n");
     }
     (cleaned.trim().to_string(), attachments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::new(width, height);
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn large_image_resized_to_max_dimension() {
+        let png = make_png(3000, 2000);
+        let (compressed, mime) = resize_and_compress(&png).unwrap();
+
+        assert_eq!(mime, "image/jpeg");
+        let result = image::load_from_memory(&compressed).unwrap();
+        assert!(result.width() <= IMAGE_MAX_DIMENSION_PX);
+        assert!(result.height() <= IMAGE_MAX_DIMENSION_PX);
+    }
+
+    #[test]
+    fn small_image_keeps_original_dimensions() {
+        let png = make_png(800, 600);
+        let (compressed, mime) = resize_and_compress(&png).unwrap();
+
+        assert_eq!(mime, "image/jpeg");
+        let result = image::load_from_memory(&compressed).unwrap();
+        assert_eq!(result.width(), 800);
+        assert_eq!(result.height(), 600);
+    }
+
+    #[test]
+    fn landscape_image_respects_aspect_ratio() {
+        let png = make_png(4000, 2000);
+        let (compressed, _) = resize_and_compress(&png).unwrap();
+
+        let result = image::load_from_memory(&compressed).unwrap();
+        assert_eq!(result.width(), 1200);
+        assert_eq!(result.height(), 600);
+    }
+
+    #[test]
+    fn portrait_image_respects_aspect_ratio() {
+        let png = make_png(2000, 4000);
+        let (compressed, _) = resize_and_compress(&png).unwrap();
+
+        let result = image::load_from_memory(&compressed).unwrap();
+        assert_eq!(result.width(), 600);
+        assert_eq!(result.height(), 1200);
+    }
+
+    #[test]
+    fn compressed_output_is_smaller_than_original() {
+        let png = make_png(3000, 2000);
+        let (compressed, _) = resize_and_compress(&png).unwrap();
+
+        assert!(compressed.len() < png.len(), "compressed {} should be < original {}", compressed.len(), png.len());
+    }
+
+    #[test]
+    fn gif_passes_through_unchanged() {
+        let gif: Vec<u8> = vec![
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+            0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0x02, 0x02, 0x44, 0x01, 0x00,
+            0x3B,
+        ];
+        let (output, mime) = resize_and_compress(&gif).unwrap();
+
+        assert_eq!(mime, "image/gif");
+        assert_eq!(output, gif);
+    }
+
+    #[test]
+    fn invalid_data_returns_error() {
+        let garbage = vec![0x00, 0x01, 0x02, 0x03];
+        assert!(resize_and_compress(&garbage).is_err());
+    }
+
+    #[test]
+    fn outbound_extracts_tmp_file() {
+        let path = "/tmp/openab_test_outbound.png";
+        std::fs::write(path, b"fake png data").unwrap();
+        let text = "Here is a screenshot:\n![screenshot](/tmp/openab_test_outbound.png)\nDone.";
+        let (cleaned, attachments) = extract_outbound_attachments(text);
+        assert_eq!(attachments.len(), 1);
+        let expected = std::fs::canonicalize(path).unwrap();
+        assert_eq!(attachments[0], expected);
+        assert!(!cleaned.contains("openab_test_outbound"));
+        assert!(cleaned.contains("Here is a screenshot:"));
+        assert!(cleaned.contains("Done."));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn outbound_blocks_non_allowlisted_path() {
+        let text = "![secret](/etc/passwd)";
+        let (cleaned, attachments) = extract_outbound_attachments(text);
+        assert!(attachments.is_empty());
+        // Blocked markers stay in text (not stripped).
+        assert!(cleaned.contains("/etc/passwd"));
+    }
+
+    #[test]
+    fn outbound_blocks_symlink_escape() {
+        // A symlink INSIDE /tmp pointing OUTSIDE the allowlist must be blocked.
+        let link = "/tmp/openab_test_symlink_escape.png";
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink("/etc/hosts", link).unwrap();
+        let text = format!("![escape]({link})");
+        let (_, attachments) = extract_outbound_attachments(&text);
+        assert!(
+            attachments.is_empty(),
+            "symlink escaping /tmp must be blocked (got {:?})",
+            attachments
+        );
+        std::fs::remove_file(link).ok();
+    }
+
+    #[test]
+    fn outbound_blocks_path_traversal() {
+        let text = "![gotcha](/tmp/../etc/hosts)";
+        let (_, attachments) = extract_outbound_attachments(text);
+        assert!(attachments.is_empty(), "/tmp/../ must be blocked");
+    }
+
+    #[test]
+    fn outbound_strips_multiple_markers() {
+        let a = "/tmp/openab_test_mult_a.png";
+        let b = "/tmp/openab_test_mult_b.png";
+        std::fs::write(a, b"a").unwrap();
+        std::fs::write(b, b"b").unwrap();
+        let text = format!("one ![a]({a}) two ![b]({b}) three");
+        let (cleaned, atts) = extract_outbound_attachments(&text);
+        assert_eq!(atts.len(), 2);
+        assert!(!cleaned.contains("openab_test_mult"));
+        std::fs::remove_file(a).ok();
+        std::fs::remove_file(b).ok();
+    }
 }

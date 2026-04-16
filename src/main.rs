@@ -7,6 +7,7 @@ mod format;
 mod host_shell;
 mod media;
 mod reactions;
+mod redact;
 mod setup;
 mod slack;
 mod stt;

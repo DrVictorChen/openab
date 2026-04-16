@@ -433,6 +433,9 @@ impl ToolEntry {
 /// during streaming before collapsing into a summary line.
 const TOOL_COLLAPSE_THRESHOLD: usize = 3;
 
+/// Render tool status lines + agent text into the final message body. Also
+/// applies [`crate::redact::redact_sensitive`] so credential / identity-file
+/// content never reaches the chat platform. See `src/redact.rs`.
 fn compose_display(tool_lines: &[ToolEntry], text: &str, streaming: bool) -> String {
     let mut out = String::new();
     if !tool_lines.is_empty() {
@@ -476,5 +479,5 @@ fn compose_display(tool_lines: &[ToolEntry], text: &str, streaming: bool) -> Str
         if !out.is_empty() { out.push('\n'); }
     }
     out.push_str(text.trim_end());
-    out
+    crate::redact::redact_sensitive(&out)
 }

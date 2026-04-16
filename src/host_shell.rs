@@ -138,7 +138,10 @@ pub async fn execute(cmd: &str, via: &str, working_dir: Option<&str>) -> String 
         let truncated: String = body.chars().take(1900).collect();
         body = format!("{truncated}\n…(truncated)\n```");
     }
-    body
+    // Defense-in-depth: scrub sensitive credential / identity-file content
+    // from shell output before it leaves the bot. `cat /etc/passwd` and
+    // friends are exactly the kind of thing that can land here.
+    crate::redact::redact_sensitive(&body)
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
