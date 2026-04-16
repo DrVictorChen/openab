@@ -447,6 +447,42 @@ impl EventHandler for Handler {
             return;
         }
 
+        // Host shell bypass: `!sh <cmd>` (or a Chinese/English natural-language
+        // variant like `請執行 launchctl list`) short-circuits ACP and runs a
+        // local shell command. Gated by `allow_host_shell` in config AND by
+        // the regular `allowed_users` allowlist (already checked above).
+        if self.allow_host_shell {
+            if let Some((cmd, via)) =
+                crate::host_shell::resolve(&msg.content, &prompt)
+            {
+                info!(len = cmd.len(), %via, "host shell bypass");
+
+                // Resolve thread before sending.
+                let thread_channel = if in_thread {
+                    ChannelRef {
+                        platform: "discord".into(),
+                        channel_id: msg.channel_id.get().to_string(),
+                        thread_id: None,
+                        parent_id: None,
+                    }
+                } else {
+                    match get_or_create_thread(&ctx, &adapter, &msg, &prompt).await {
+                        Ok(ch) => ch,
+                        Err(e) => {
+                            error!("failed to create thread for host shell bypass: {e}");
+                            return;
+                        }
+                    }
+                };
+
+                let body = crate::host_shell::execute(cmd, via, None).await;
+                if let Err(e) = adapter.send_message(&thread_channel, &body).await {
+                    error!("failed to send host shell bypass output: {e}");
+                }
+                return;
+            }
+        }
+
         let display_name = msg
             .member
             .as_ref()

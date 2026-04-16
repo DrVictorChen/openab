@@ -4,6 +4,7 @@ mod config;
 mod discord;
 mod error_display;
 mod format;
+mod host_shell;
 mod media;
 mod reactions;
 mod setup;
