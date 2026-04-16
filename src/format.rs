@@ -1,3 +1,22 @@
+/// Remove ANSI escape sequences (CSI / OSC) so plain-text sinks (e.g. chat)
+/// stay readable. Needed because the Cursor Agent CLI emits ANSI colour
+/// codes even when stdout is not a TTY.
+pub fn strip_ansi(text: &str) -> String {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        // CSI: ESC [ params intermediate final-byte; OSC: ESC ] ... BEL or ST.
+        regex::Regex::new(concat!(
+            r"\x1b\[\x30-\x3f*[\x20-\x2f]*[\x40-\x7e]",
+            r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)",
+            r"|\x1b[\[\]()#%][\x20-\x7e]*",
+            r"|\x1b[\x20-\x2f][\x30-\x7e]",
+        ))
+        .expect("strip_ansi regex")
+    });
+    re.replace_all(text, "").into_owned()
+}
+
 /// Split text into chunks at line boundaries, each <= limit Unicode characters (UTF-8 safe).
 /// Discord's message limit counts Unicode characters, not bytes.
 pub fn split_message(text: &str, limit: usize) -> Vec<String> {

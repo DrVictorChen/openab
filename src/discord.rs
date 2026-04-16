@@ -463,8 +463,9 @@ impl EventHandler for Handler {
             is_bot: msg.author.bot,
         };
 
-        // Build extra content blocks from attachments (images, audio)
+        // Build extra content blocks from attachments (images, audio, files)
         let mut extra_blocks = Vec::new();
+        let mut non_media_attachments: Vec<media::AttachmentSpec> = Vec::new();
         for attachment in &msg.attachments {
             let mime = attachment.content_type.as_deref().unwrap_or("");
             if media::is_audio_mime(mime) {
@@ -497,6 +498,25 @@ impl EventHandler for Handler {
             ).await {
                 debug!(url = %attachment.url, filename = %attachment.filename, "adding image attachment");
                 extra_blocks.push(block);
+            } else {
+                // Neither image nor audio — download to /tmp/openab_attachments/
+                // and include the file path in a trailing text block so the
+                // agent can read it from disk (PDFs, tarballs, logs, etc.).
+                non_media_attachments.push(media::AttachmentSpec {
+                    url: &attachment.url,
+                    filename: &attachment.filename,
+                    size: u64::from(attachment.size),
+                    content_type: attachment.content_type.as_deref(),
+                });
+            }
+        }
+        if !non_media_attachments.is_empty() {
+            let session_key = msg.channel_id.get().to_string();
+            let lines = media::download_non_media_attachments(&session_key, &non_media_attachments).await;
+            if !lines.is_empty() {
+                extra_blocks.push(ContentBlock::Text {
+                    text: format!("Attached files:\n{}", lines.join("\n")),
+                });
             }
         }
 

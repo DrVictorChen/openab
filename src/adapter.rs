@@ -298,7 +298,10 @@ impl AdapterRouter {
                         if let Some(event) = classify_notification(&notification) {
                             match event {
                                 AcpEvent::Text(t) => {
-                                    text_buf.push_str(&t);
+                                    // Strip ANSI escapes — Cursor Agent CLI emits them even
+                                    // when stdout is not a TTY, and they render as garbage in
+                                    // chat.
+                                    text_buf.push_str(&format::strip_ansi(&t));
                                     if let Some(tx) = &buf_tx {
                                         let _ = tx.send(compose_display(&tool_lines, &text_buf, true));
                                     }
