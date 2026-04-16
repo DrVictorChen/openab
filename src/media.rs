@@ -1,5 +1,5 @@
 use crate::acp::ContentBlock;
-use crate::config::SttConfig;
+use crate::config::{OutboundConfig, SttConfig};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use image::ImageReader;
@@ -273,103 +273,6 @@ async fn download_file_to_path(url: &str, dir: &str, path: &str) -> anyhow::Resu
     Ok(())
 }
 
-// --- Outbound attachments ---
-
-/// Maximum file size for outbound attachments (25 MB — Discord limit).
-pub const OUTBOUND_MAX_SIZE: u64 = 25 * 1024 * 1024;
-
-/// Directories from which outbound attachments are allowed. Agents produce
-/// file paths in the `![alt](/path)` marker; only paths that canonicalize
-/// to live under one of these prefixes will be uploaded.
-const OUTBOUND_ALLOWED_PREFIXES: &[&str] = &["/tmp/", "/var/folders/"];
-
-/// Canonicalized allowlist, resolved once at startup. On macOS `/tmp` is a
-/// symlink to `/private/tmp`; canonicalizing means later `Path::starts_with`
-/// checks compare canonical ↔ canonical. Entries that fail to canonicalize
-/// (e.g. missing on this host) are dropped silently.
-static OUTBOUND_ALLOWED_CANONICAL: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
-    OUTBOUND_ALLOWED_PREFIXES
-        .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .collect()
-});
-
-/// Regex for outbound attachment markers: `![alt](/path/to/file)`.
-static OUTBOUND_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"!\[[^\]]*\]\((/[^\)]+)\)").unwrap()
-});
-
-/// Scan agent response for `![alt](/path)` markers. Returns (cleaned text,
-/// list of canonicalized file paths to upload).
-///
-/// A path is included only if it:
-/// 1. Canonicalizes successfully (resolves symlinks + `..`),
-/// 2. The canonical path lives under an allowlisted prefix (defends against
-///    symlink escape and path traversal),
-/// 3. The file exists, is a regular file, and is ≤ 25 MB.
-///
-/// Markers that pass all checks are stripped from the cleaned text. Markers
-/// that fail (blocked, too large, not a file, missing) are left in the text
-/// so the user can see what the agent attempted.
-pub fn extract_outbound_attachments(text: &str) -> (String, Vec<PathBuf>) {
-    let mut attachments = Vec::new();
-    let mut paths_to_strip = Vec::new();
-
-    for cap in OUTBOUND_RE.captures_iter(text) {
-        let full_match = cap.get(0).unwrap().as_str();
-        let path_str = &cap[1];
-        let path = PathBuf::from(path_str);
-
-        // Canonicalize first — resolves symlinks AND `..` components.
-        let canonical = match std::fs::canonicalize(&path) {
-            Ok(p) => p,
-            Err(e) => {
-                debug!(path = %path_str, error = %e, "outbound attachment cannot be canonicalized");
-                continue;
-            }
-        };
-
-        let allowed = OUTBOUND_ALLOWED_CANONICAL
-            .iter()
-            .any(|prefix| canonical.starts_with(prefix));
-        if !allowed {
-            warn!(
-                path = %path_str,
-                canonical = %canonical.display(),
-                "outbound attachment blocked: canonical path not in allowlist"
-            );
-            continue;
-        }
-
-        match std::fs::metadata(&canonical) {
-            Ok(meta) if meta.is_file() && meta.len() <= OUTBOUND_MAX_SIZE => {
-                info!(path = %canonical.display(), size = meta.len(), "outbound attachment found");
-                attachments.push(canonical);
-                paths_to_strip.push(full_match.to_string());
-            }
-            Ok(meta) if meta.len() > OUTBOUND_MAX_SIZE => {
-                warn!(path = %canonical.display(), size = meta.len(), "outbound attachment too large (>25MB)");
-            }
-            Ok(_) => {
-                warn!(path = %canonical.display(), "outbound attachment is not a regular file");
-            }
-            Err(e) => {
-                debug!(path = %canonical.display(), error = %e, "outbound attachment metadata error");
-            }
-        }
-    }
-
-    let mut cleaned = text.to_string();
-    for marker in &paths_to_strip {
-        cleaned = cleaned.replace(marker, "");
-    }
-    // Collapse blank-line runs left behind by stripped markers.
-    while cleaned.contains("\n\n\n") {
-        cleaned = cleaned.replace("\n\n\n", "\n\n");
-    }
-    (cleaned.trim().to_string(), attachments)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,64 +354,295 @@ mod tests {
         let garbage = vec![0x00, 0x01, 0x02, 0x03];
         assert!(resize_and_compress(&garbage).is_err());
     }
+}
+
+// --- Outbound attachments ---
+//
+// Implements the agent → chat file upload pathway requested in
+// openabdev/openab#298 and the security hardening in openabdev/openab#355.
+// Agents write `![alt](/path)` markdown in their response; this module
+// extracts, validates, and surfaces paths to the adapter layer (which
+// uploads each file as a native chat attachment).
+
+/// Regex for outbound attachment markers: `![alt](/path/to/file)`.
+static OUTBOUND_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"!\[[^\]]*\]\((/[^\)]+)\)").unwrap()
+});
+
+/// Canonicalize the configured allowlist once at first use. On macOS
+/// `/tmp` is a symlink to `/private/tmp`; canonicalizing means later
+/// `Path::starts_with` checks compare canonical ↔ canonical.
+///
+/// Returned as `Vec<PathBuf>`. Entries that fail to canonicalize
+/// (missing directory on this host) are dropped silently.
+fn canonicalize_allowlist(dirs: &[String]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter_map(|p| match std::fs::canonicalize(p) {
+            Ok(canon) => Some(canon),
+            Err(e) => {
+                warn!(dir = p, error = %e, "outbound: allowed dir not canonicalizable, dropping");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Scan agent response `text` for `![alt](/path)` markers, validate each
+/// path against `config`, and return `(cleaned_text, list_of_paths)`.
+///
+/// Validation rules (all must pass):
+/// 1. Canonicalization succeeds — resolves symlinks AND `..` components
+///    (closes symlink escape and path traversal attacks).
+/// 2. Canonical path lives under one of `config.allowed_dirs`
+///    (compared component-wise with `Path::starts_with`, not string prefix).
+/// 3. The resolved target is a regular file and ≤ `config.max_size_bytes`.
+/// 4. Total attachments per call capped at `config.max_per_message`
+///    (extras are dropped with a warning; the markers stay in the text so
+///    users see what was attempted).
+///
+/// If `config.enabled` is false this function is a no-op — the input
+/// text is returned untouched and no paths are extracted.
+///
+/// Markers for files that pass every check are stripped from the cleaned
+/// text. Markers that fail (blocked, too large, missing) stay in the text
+/// so the user sees what the agent tried to send.
+pub fn extract_outbound_attachments(
+    text: &str,
+    config: &OutboundConfig,
+) -> (String, Vec<PathBuf>) {
+    if !config.enabled {
+        return (text.to_string(), Vec::new());
+    }
+    let allowlist = canonicalize_allowlist(&config.allowed_dirs);
+    if allowlist.is_empty() {
+        warn!("outbound: enabled but every allowed_dir failed to canonicalize; refusing to send");
+        return (text.to_string(), Vec::new());
+    }
+
+    let mut attachments = Vec::new();
+    let mut paths_to_strip = Vec::new();
+    let mut over_cap_dropped = 0usize;
+
+    for cap in OUTBOUND_RE.captures_iter(text) {
+        if attachments.len() >= config.max_per_message {
+            over_cap_dropped += 1;
+            continue;
+        }
+
+        let full_match = cap.get(0).unwrap().as_str();
+        let path_str = &cap[1];
+        let path = PathBuf::from(path_str);
+
+        // Rule 1: canonicalize first. Resolves symlinks AND `..` components.
+        let canonical = match std::fs::canonicalize(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(path = %path_str, error = %e, "outbound: cannot canonicalize");
+                continue;
+            }
+        };
+
+        // Rule 2: component-wise allowlist check on canonical path.
+        let allowed = allowlist.iter().any(|prefix| canonical.starts_with(prefix));
+        if !allowed {
+            warn!(
+                path = %path_str,
+                canonical = %canonical.display(),
+                "outbound: path not in allowed_dirs"
+            );
+            continue;
+        }
+
+        // Rule 3: regular file within size cap (metadata on canonical path
+        // is symlink-safe at this point — the link was already resolved).
+        let size_cap = config.max_size_bytes();
+        match std::fs::metadata(&canonical) {
+            Ok(meta) if meta.is_file() && meta.len() <= size_cap => {
+                info!(path = %canonical.display(), size = meta.len(), "outbound: attachment accepted");
+                attachments.push(canonical);
+                paths_to_strip.push(full_match.to_string());
+            }
+            Ok(meta) if meta.len() > size_cap => {
+                warn!(
+                    path = %canonical.display(),
+                    size = meta.len(),
+                    limit_mb = config.max_file_size_mb,
+                    "outbound: over size limit"
+                );
+            }
+            Ok(_) => {
+                warn!(path = %canonical.display(), "outbound: not a regular file");
+            }
+            Err(e) => {
+                debug!(path = %canonical.display(), error = %e, "outbound: metadata error");
+            }
+        }
+    }
+
+    if over_cap_dropped > 0 {
+        warn!(
+            over_cap_dropped,
+            cap = config.max_per_message,
+            "outbound: per-message cap hit"
+        );
+    }
+
+    let mut cleaned = text.to_string();
+    for marker in &paths_to_strip {
+        cleaned = cleaned.replace(marker, "");
+    }
+    while cleaned.contains("\n\n\n") {
+        cleaned = cleaned.replace("\n\n\n", "\n\n");
+    }
+    (cleaned.trim().to_string(), attachments)
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    fn cfg_enabled() -> OutboundConfig {
+        OutboundConfig {
+            enabled: true,
+            ..OutboundConfig::default()
+        }
+    }
 
     #[test]
-    fn outbound_extracts_tmp_file() {
-        let path = "/tmp/openab_test_outbound.png";
-        std::fs::write(path, b"fake png data").unwrap();
-        let text = "Here is a screenshot:\n![screenshot](/tmp/openab_test_outbound.png)\nDone.";
-        let (cleaned, attachments) = extract_outbound_attachments(text);
-        assert_eq!(attachments.len(), 1);
+    fn disabled_by_default_is_noop() {
+        let cfg = OutboundConfig::default();
+        assert!(!cfg.enabled);
+        let text = "![foo](/tmp/does-not-matter.png)";
+        let (cleaned, atts) = extract_outbound_attachments(text, &cfg);
+        assert_eq!(cleaned, text);
+        assert!(atts.is_empty());
+    }
+
+    #[test]
+    fn enabled_extracts_tmp_file() {
+        let path = "/tmp/openab_pr300_happy.png";
+        std::fs::write(path, b"png").unwrap();
+        let text = "Here: ![screenshot](/tmp/openab_pr300_happy.png) done.";
+        let (cleaned, atts) = extract_outbound_attachments(text, &cfg_enabled());
+        assert_eq!(atts.len(), 1);
         let expected = std::fs::canonicalize(path).unwrap();
-        assert_eq!(attachments[0], expected);
-        assert!(!cleaned.contains("openab_test_outbound"));
-        assert!(cleaned.contains("Here is a screenshot:"));
-        assert!(cleaned.contains("Done."));
+        assert_eq!(atts[0], expected);
+        assert!(!cleaned.contains("openab_pr300_happy"));
         std::fs::remove_file(path).ok();
     }
 
     #[test]
-    fn outbound_blocks_non_allowlisted_path() {
+    fn blocks_non_allowlisted_path() {
         let text = "![secret](/etc/passwd)";
-        let (cleaned, attachments) = extract_outbound_attachments(text);
-        assert!(attachments.is_empty());
-        // Blocked markers stay in text (not stripped).
+        let (cleaned, atts) = extract_outbound_attachments(text, &cfg_enabled());
+        assert!(atts.is_empty());
+        // Blocked markers stay in text so the user sees the attempt.
         assert!(cleaned.contains("/etc/passwd"));
     }
 
     #[test]
-    fn outbound_blocks_symlink_escape() {
-        // A symlink INSIDE /tmp pointing OUTSIDE the allowlist must be blocked.
-        let link = "/tmp/openab_test_symlink_escape.png";
+    fn blocks_symlink_escape() {
+        let link = "/tmp/openab_pr300_symlink.png";
         let _ = std::fs::remove_file(link);
         std::os::unix::fs::symlink("/etc/hosts", link).unwrap();
-        let text = format!("![escape]({link})");
-        let (_, attachments) = extract_outbound_attachments(&text);
+        let text = format!("![esc]({link})");
+        let (_, atts) = extract_outbound_attachments(&text, &cfg_enabled());
         assert!(
-            attachments.is_empty(),
-            "symlink escaping /tmp must be blocked (got {:?})",
-            attachments
+            atts.is_empty(),
+            "symlink escaping /tmp must be blocked: {:?}",
+            atts
         );
         std::fs::remove_file(link).ok();
     }
 
     #[test]
-    fn outbound_blocks_path_traversal() {
-        let text = "![gotcha](/tmp/../etc/hosts)";
-        let (_, attachments) = extract_outbound_attachments(text);
-        assert!(attachments.is_empty(), "/tmp/../ must be blocked");
+    fn blocks_path_traversal() {
+        let (_, atts) =
+            extract_outbound_attachments("![x](/tmp/../etc/hosts)", &cfg_enabled());
+        assert!(atts.is_empty(), "/tmp/../ must be blocked");
     }
 
     #[test]
-    fn outbound_strips_multiple_markers() {
-        let a = "/tmp/openab_test_mult_a.png";
-        let b = "/tmp/openab_test_mult_b.png";
+    fn respects_custom_allowed_dirs() {
+        let dir = "/tmp/openab_pr300_custom";
+        std::fs::create_dir_all(dir).unwrap();
+        let path = format!("{dir}/file.png");
+        std::fs::write(&path, b"x").unwrap();
+
+        // Default allowed_dirs is /tmp and /var/folders — this path passes.
+        let default_cfg = cfg_enabled();
+        let (_, atts) = extract_outbound_attachments(
+            &format!("![a]({path})"),
+            &default_cfg,
+        );
+        assert_eq!(atts.len(), 1);
+
+        // Narrow the allowed dirs: only accept something unrelated.
+        let narrow_cfg = OutboundConfig {
+            enabled: true,
+            allowed_dirs: vec!["/var/empty/".into()],
+            ..OutboundConfig::default()
+        };
+        let (_, atts_narrow) = extract_outbound_attachments(
+            &format!("![a]({path})"),
+            &narrow_cfg,
+        );
+        assert!(atts_narrow.is_empty(), "narrowed allowlist must exclude /tmp");
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn enforces_max_file_size_mb() {
+        // 2 MB file, 1 MB limit → blocked.
+        let path = "/tmp/openab_pr300_large.bin";
+        std::fs::write(path, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let cfg = OutboundConfig {
+            enabled: true,
+            max_file_size_mb: 1,
+            ..OutboundConfig::default()
+        };
+        let (_, atts) = extract_outbound_attachments(
+            &format!("![big]({path})"),
+            &cfg,
+        );
+        assert!(atts.is_empty(), "file exceeding max_file_size_mb must be blocked");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn enforces_max_per_message() {
+        let mut text = String::new();
+        let mut paths = Vec::new();
+        for i in 0..5 {
+            let p = format!("/tmp/openab_pr300_permsg_{i}.png");
+            std::fs::write(&p, b"x").unwrap();
+            text.push_str(&format!("![a{i}]({p})\n"));
+            paths.push(p);
+        }
+        let cfg = OutboundConfig {
+            enabled: true,
+            max_per_message: 2,
+            ..OutboundConfig::default()
+        };
+        let (_, atts) = extract_outbound_attachments(&text, &cfg);
+        assert_eq!(atts.len(), 2, "must cap at max_per_message");
+        for p in &paths {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    #[test]
+    fn strips_multiple_valid_markers() {
+        let a = "/tmp/openab_pr300_multi_a.png";
+        let b = "/tmp/openab_pr300_multi_b.png";
         std::fs::write(a, b"a").unwrap();
         std::fs::write(b, b"b").unwrap();
         let text = format!("one ![a]({a}) two ![b]({b}) three");
-        let (cleaned, atts) = extract_outbound_attachments(&text);
+        let (cleaned, atts) = extract_outbound_attachments(&text, &cfg_enabled());
         assert_eq!(atts.len(), 2);
-        assert!(!cleaned.contains("openab_test_mult"));
+        assert!(!cleaned.contains("openab_pr300_multi"));
         std::fs::remove_file(a).ok();
         std::fs::remove_file(b).ok();
     }
