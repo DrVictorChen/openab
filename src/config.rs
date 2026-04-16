@@ -98,6 +98,24 @@ pub struct DiscordConfig {
     /// Human message resets the counter. Default: 20.
     #[serde(default = "default_max_bot_turns")]
     pub max_bot_turns: u32,
+    /// Absolute paths injected into a `<shared_memory>` block at the start of
+    /// every agent prompt — useful for pointing the agent at a `MEMORY.md`, a
+    /// daily-notes directory, or a project-briefs file. Empty (default) skips
+    /// the injection entirely.
+    #[serde(default)]
+    pub memory_paths: Vec<String>,
+    /// When true, inject a `<discord_capabilities>` block into every prompt
+    /// documenting the `![alt](/path)` outbound attachment syntax and allowed
+    /// path prefixes. Default false — only turn on for deployments that want
+    /// the agent to proactively send files back.
+    #[serde(default)]
+    pub inject_capabilities: bool,
+    /// When true, messages starting with `!sh ` short-circuit ACP and run a
+    /// shell command on the host, returning the output as a reply. DANGEROUS:
+    /// this is effectively an authenticated shell for anyone in
+    /// `allowed_users`. Default false.
+    #[serde(default)]
+    pub allow_host_shell: bool,
 }
 
 fn default_max_bot_turns() -> u32 { 20 }

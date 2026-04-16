@@ -132,6 +132,14 @@ pub struct Handler {
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
     pub bot_turns: tokio::sync::Mutex<BotTurnTracker>,
+    /// See `DiscordConfig::memory_paths` — empty means no `<shared_memory>`
+    /// block is injected.
+    pub memory_paths: Vec<String>,
+    /// See `DiscordConfig::inject_capabilities` — toggles the
+    /// `<discord_capabilities>` block describing `![alt](/path)` syntax.
+    pub inject_capabilities: bool,
+    /// See `DiscordConfig::allow_host_shell` — enables the `!sh` bypass.
+    pub allow_host_shell: bool,
 }
 
 impl Handler {
@@ -221,7 +229,6 @@ impl Handler {
 
         (involved, other_bot_present)
     }
-}
 
 #[serenity::async_trait]
 impl EventHandler for Handler {
@@ -491,6 +498,14 @@ impl EventHandler for Handler {
                 debug!(url = %attachment.url, filename = %attachment.filename, "adding image attachment");
                 extra_blocks.push(block);
             }
+        }
+
+        // Prepend shared_memory / discord_capabilities preamble blocks.
+        // AdapterRouter places all `ContentBlock::Text` extras before the main
+        // prompt, so we insert at the front so system preamble leads the
+        // conversation, before user-provided transcripts and images.
+        if let Some(preamble) = build_preamble(&self.memory_paths, self.inject_capabilities) {
+            extra_blocks.insert(0, ContentBlock::Text { text: preamble });
         }
 
         tracing::debug!(
@@ -823,6 +838,40 @@ impl BotTurnTracker {
 static ROLE_MENTION_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"<@&\d+>").unwrap()
 });
+
+/// Build an optional preamble block combining `<shared_memory>` (if
+/// `memory_paths` is non-empty) and `<discord_capabilities>` (if
+/// `inject_capabilities` is true). Returns `None` when both opt-outs are in
+/// effect so we don't insert an empty block.
+fn build_preamble(memory_paths: &[String], inject_capabilities: bool) -> Option<String> {
+    let have_memory = !memory_paths.is_empty();
+    if !have_memory && !inject_capabilities {
+        return None;
+    }
+    let mut s = String::new();
+    if have_memory {
+        s.push_str("<shared_memory>
+");
+        for p in memory_paths {
+            s.push_str(&format!("- {p}
+"));
+        }
+        s.push_str(
+            "When asked to remember or update context, write to these paths              (append for daily notes, curate for long-term memory).
+             </shared_memory>
+
+",
+        );
+    }
+    if inject_capabilities {
+        s.push_str(
+            "<discord_capabilities>
+             To send images or files back to the chat, include `![alt](/path/to/file)`              markdown in your reply. OpenAB auto-detects the marker, uploads the file              as a native Discord attachment, and strips the marker from the visible text.              Allowed paths: /tmp/, /var/folders/. Max size 25 MB. Do NOT use curl or the              Discord API directly — the markdown syntax is the only supported pathway.
+             </discord_capabilities>",
+        );
+    }
+    Some(s.trim_end().to_string())
+}
 
 fn resolve_mentions(content: &str, bot_id: UserId) -> String {
     // 1. Strip the bot's own trigger mention

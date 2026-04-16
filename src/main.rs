@@ -191,6 +191,9 @@ async fn main() -> anyhow::Result<()> {
                     session_ttl: std::time::Duration::from_secs(ttl_secs),
                     max_bot_turns: discord_cfg.max_bot_turns,
                     bot_turns: tokio::sync::Mutex::new(discord::BotTurnTracker::new(discord_cfg.max_bot_turns)),
+                    memory_paths: discord_cfg.memory_paths,
+                    inject_capabilities: discord_cfg.inject_capabilities,
+                    allow_host_shell: discord_cfg.allow_host_shell,
                 };
 
                 let intents = GatewayIntents::GUILD_MESSAGES

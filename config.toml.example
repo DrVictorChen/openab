@@ -14,6 +14,9 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allow_user_messages = "involved"  # "involved" (default) | "mentions"
                                      # "involved" = reply in threads bot owns or has participated in
                                      # "mentions" = always require @mention
+# memory_paths = []            # absolute paths injected into <shared_memory> preamble
+# inject_capabilities = false  # injects <discord_capabilities> preamble describing ![alt](/path) outbound attachment syntax
+# allow_host_shell = false     # DANGEROUS: enables `!sh <cmd>` host-shell bypass for allowed_users
 
 # [slack]
 # bot_token = "${SLACK_BOT_TOKEN}"     # Bot User OAuth Token (xoxb-...)
