@@ -6,4 +6,4 @@ export PATH=/Users/weiming/.nvm/versions/node/v24.13.0/bin:/Users/weiming/.local
 set -a
 source ./.env
 set +a
-exec /Users/weiming/.local/bin/openab configs/cursor.toml
+exec /Users/weiming/.local/bin/openab run configs/cursor.toml
