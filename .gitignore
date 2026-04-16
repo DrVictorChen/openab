@@ -4,3 +4,11 @@ config.toml
 .DS_Store
 .env
 .kiro/
+
+# Deploy runtime state — produced by launchd, never committed.
+deploy-multi/.env
+deploy-multi/logs/
+deploy-multi/configs/*.local.toml
+
+# Worktrees / IDE scratch
+/.claude/

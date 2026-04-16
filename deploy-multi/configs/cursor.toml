@@ -1,0 +1,34 @@
+[discord]
+bot_token = "${DISCORD_TOKEN_CURSOR}"
+allowed_channels = ["${CHANNEL_CURSOR}"]
+allowed_users = ["${ALLOWED_HUMAN_VICTOR}"]
+allow_bot_messages = "mentions"
+trusted_bot_ids = ["${TRIGGER_BOT_JARVIS}"]
+memory_paths = [
+  "/Users/weiming/.openclaw/workspace/MEMORY.md",
+  "/Users/weiming/.openclaw/workspace/memory/",
+]
+inject_capabilities = true
+allow_host_shell = true
+
+[agent]
+command = "/Users/weiming/.local/bin/agent"
+# Use "agent" directly (not "cursor") to avoid double "agent agent" issue.
+# cursor shim does: exec agent "$@", so "cursor agent acp" becomes "agent agent acp" (wrong).
+args = ["--yolo", "--sandbox", "disabled", "acp"]
+working_dir = "${AGENT_WORKDIR}"
+
+# Cursor CLI often embeds ANSI color codes in ACP text chunks; Discord shows them as garbage.
+[agent.env]
+NO_COLOR = "1"
+FORCE_COLOR = "0"
+CLICOLOR = "0"
+TERM = "dumb"
+
+[pool]
+max_sessions = 10
+session_ttl_hours = 24
+
+[reactions]
+enabled = true
+remove_after_reply = false
