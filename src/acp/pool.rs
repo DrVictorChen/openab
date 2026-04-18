@@ -189,13 +189,12 @@ impl SessionPool {
         }
 
         if state.active.len() >= self.max_sessions {
-            if let Some((key, expected_conn, _, _sid)) = eviction_candidate {
+            if let Some((key, expected_conn, _, sid)) = eviction_candidate {
                 if remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
-                    // Reinsert temporarily so suspend_entry can handle session-id persistence
-                    // and temp-dir cleanup in one place.
+                    // Reinsert temporarily so suspend_entry can handle shared cleanup logic.
                     state.active.insert(key.clone(), expected_conn);
                     info!(evicted = %key, "pool full, suspending oldest idle session");
-                    suspend_entry(&mut state, &key);
+                    suspend_entry(&mut state, &key, sid);
                 } else {
                     warn!(evicted = %key, "pool full but eviction candidate changed before removal");
                 }
@@ -323,12 +322,12 @@ impl SessionPool {
         }
 
         let mut state = self.state.write().await;
-        for (key, expected_conn, _sid) in stale {
+        for (key, expected_conn, sid) in stale {
             if remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
                 // Reinsert temporarily so suspend_entry applies shared cleanup logic.
                 state.active.insert(key.clone(), expected_conn);
                 info!(thread_id = %key, "cleaning up idle session");
-                suspend_entry(&mut state, &key);
+                suspend_entry(&mut state, &key, sid);
             }
         }
     }
@@ -345,11 +344,11 @@ impl SessionPool {
 /// from active. The connection is dropped, triggering process group kill.
 /// Also removes the session's non-media attachment download directory
 /// (`/tmp/openab_attachments/{thread_id}`) to avoid unbounded disk growth.
-fn suspend_entry(state: &mut PoolState, thread_id: &str) {
-    if let Some(conn) = state.active.remove(thread_id) {
-        if let Some(sid) = &conn.acp_session_id {
+fn suspend_entry(state: &mut PoolState, thread_id: &str, sid: Option<String>) {
+    if state.active.remove(thread_id).is_some() {
+        if let Some(sid) = sid {
             info!(thread_id, session_id = %sid, "suspending session");
-            state.suspended.insert(thread_id.to_string(), sid.clone());
+            state.suspended.insert(thread_id.to_string(), sid);
         }
         // conn dropped here → Drop impl kills process group
 
