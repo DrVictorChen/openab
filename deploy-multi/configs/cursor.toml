@@ -1,6 +1,15 @@
 [discord]
 bot_token = "${DISCORD_TOKEN_CURSOR}"
 allowed_channels = ["${CHANNEL_CURSOR}"]
+allowed_users = ["${ALLOWED_HUMAN_VICTOR}"]
+allow_bot_messages = "mentions"
+trusted_bot_ids = ["${TRIGGER_BOT_JARVIS}"]
+memory_paths = [
+  "/Users/weiming/.openclaw/workspace/MEMORY.md",
+  "/Users/weiming/.openclaw/workspace/memory/",
+]
+inject_capabilities = true
+allow_host_shell = true
 
 [agent]
 command = "/Users/weiming/.local/bin/agent"
@@ -19,6 +28,13 @@ TERM = "dumb"
 [pool]
 max_sessions = 10
 session_ttl_hours = 24
+
+[outbound]
+enabled = true
+allowed_dirs = ["/tmp/", "/var/folders/"]
+max_file_size_mb = 25
+max_per_message = 10
+max_per_minute_per_channel = 30
 
 [reactions]
 enabled = true

@@ -1,12 +1,12 @@
-use regex::Regex;
-use std::sync::OnceLock;
-
-/// Remove ANSI escape sequences (CSI / OSC) so plain-text sinks (e.g. Discord) stay readable.
+/// Remove ANSI escape sequences (CSI / OSC) so plain-text sinks (e.g. chat)
+/// stay readable. Needed because the Cursor Agent CLI emits ANSI colour
+/// codes even when stdout is not a TTY.
 pub fn strip_ansi(text: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        // CSI: ESC [ params intermediate final-byte; OSC: ESC ] ... BEL or ST
-        Regex::new(concat!(
+        // CSI: ESC [ params intermediate final-byte; OSC: ESC ] ... BEL or ST.
+        regex::Regex::new(concat!(
             r"\x1b\[\x30-\x3f*[\x20-\x2f]*[\x40-\x7e]",
             r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)",
             r"|\x1b[\[\]()#%][\x20-\x7e]*",
@@ -62,11 +62,30 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     chunks
 }
 
-/// Truncate a string to at most `limit` Unicode characters.
-/// Discord's message limit counts Unicode characters, not bytes.
-pub fn truncate_chars(s: &str, limit: usize) -> &str {
-    match s.char_indices().nth(limit) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
+/// Shorten a prompt into a thread title: collapse GitHub URLs and cap at 40 chars.
+pub fn shorten_thread_name(prompt: &str) -> String {
+    use std::sync::LazyLock;
+    static GH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"https?://github\.com/([^/]+/[^/]+)/(issues|pull)/(\d+)").unwrap()
+    });
+    // Strip @(role) and @(user) placeholders left by resolve_mentions()
+    let cleaned = prompt.replace("@(role)", "").replace("@(user)", "");
+    let shortened = GH_RE.replace_all(cleaned.trim(), "$1#$3");
+    let name: String = shortened.chars().take(40).collect();
+    if name.len() < shortened.len() {
+        format!("{name}...")
+    } else {
+        name
     }
+}
+
+
+/// Truncate a string to at most `limit` Unicode characters, keeping the tail
+/// (most recent output) for better streaming UX.
+pub fn truncate_chars_tail(s: &str, limit: usize) -> String {
+    let total = s.chars().count();
+    if total <= limit {
+        return s.to_string();
+    }
+    s.chars().skip(total - limit).collect()
 }

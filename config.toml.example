@@ -1,7 +1,35 @@
+# Enable one or more adapters. At least one [discord] or [slack] section is required.
+
 [discord]
 bot_token = "${DISCORD_BOT_TOKEN}"
-allowed_channels = ["1234567890"]
-# allowed_users = ["<YOUR_DISCORD_USER_ID>"]  # empty or omitted = allow all users
+# allow_all_channels = true            # true = allow all channels; false = only allowed_channels
+#                                      # omitted = auto-detect from list (non-empty → false, empty → true)
+allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-detected as false
+# allow_all_users = true               # true = any user; false = only allowed_users
+#                                      # omitted = auto-detect from list (non-empty → false, empty → true)
+# allowed_users = ["<YOUR_DISCORD_USER_ID>"]  # ↑ omitted + empty/absent list → auto-detected as true
+# allow_bot_messages = "off"  # "off" (default) | "mentions" | "all"
+                               # "mentions" is recommended for multi-agent collaboration
+# trusted_bot_ids = []         # empty = any bot (mode permitting); set to restrict
+# allow_user_messages = "involved"  # "involved" (default) | "mentions"
+                                     # "involved" = reply in threads bot owns or has participated in
+                                     # "mentions" = always require @mention
+# memory_paths = []            # absolute paths injected into <shared_memory> preamble
+# inject_capabilities = false  # injects <discord_capabilities> preamble describing ![alt](/path) outbound attachment syntax
+# allow_host_shell = false     # DANGEROUS: enables `!sh <cmd>` host-shell bypass for allowed_users
+
+# [slack]
+# bot_token = "${SLACK_BOT_TOKEN}"     # Bot User OAuth Token (xoxb-...)
+# app_token = "${SLACK_APP_TOKEN}"     # App-Level Token (xapp-...) for Socket Mode
+# allow_all_channels = true            # true (default) = allow all channels; false = only allowed_channels
+# allowed_channels = ["C0123456789"]   # only checked when allow_all_channels = false
+# allow_all_users = true               # true (default) = any user; false = only allowed_users
+# allowed_users = ["U0123456789"]      # only checked when allow_all_users = false
+# allow_bot_messages = "off"           # "off" (default) | "mentions" | "all"
+# trusted_bot_ids = []                 # empty = any bot (mode permitting); set to restrict
+# allow_user_messages = "involved"     # "involved" (default) | "mentions"
+                                        # "involved" = reply in threads bot has participated in
+                                        # "mentions" = always require @mention
 
 [agent]
 command = "kiro-cli"
@@ -32,6 +60,21 @@ working_dir = "/home/agent"
 # working_dir = "/home/agent"
 # env = {}  # Auth via: kubectl exec -it <pod> -- gh auth login -p https -w
 
+# [agent]
+# command = "opencode"
+# args = ["acp"]
+# working_dir = "/home/node"
+# # Note: opencode handles tool authorization internally and never emits
+# # session/request_permission — all tools run without user confirmation,
+# # equivalent to --trust-all-tools on other backends.
+# # Run `opencode auth login` once before starting openab.
+
+# [agent]
+# command = "cursor-agent"
+# args = ["acp", "--model", "auto", "--workspace", "/home/agent"]
+# working_dir = "/home/agent"
+# env = {}  # Auth via: kubectl exec -it <pod> -- cursor-agent login
+
 [pool]
 max_sessions = 10
 session_ttl_hours = 24
@@ -55,3 +98,20 @@ stall_soft_ms = 10000
 stall_hard_ms = 30000
 done_hold_ms = 1500
 error_hold_ms = 2500
+
+# Outbound file attachments — when enabled, agents that include
+# `![alt](/path/to/file)` markdown in their replies will have the file
+# uploaded as a native chat attachment and the marker stripped from the
+# displayed text.
+#
+# This feature is opt-in because it opens a path from the host filesystem
+# to the chat channel. Enable only after verifying your deployment's
+# threat model accepts it. See openabdev/openab#355 for the security
+# rationale.
+#
+# [outbound]
+# enabled = false
+# allowed_dirs = ["/tmp/", "/var/folders/"]  # canonicalized at send time
+# max_file_size_mb = 25                      # 25 MB matches Discord's limit
+# max_per_message = 10                       # per agent response
+# max_per_minute_per_channel = 30            # sliding window flood guard

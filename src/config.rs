@@ -3,9 +3,38 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Controls whether the bot processes messages from other Discord bots.
+///
+/// Inspired by Hermes Agent's `DISCORD_ALLOW_BOTS` 3-value design:
+/// - `Off` (default): ignore all bot messages (safe default, no behavior change)
+/// - `Mentions`: only process bot messages that @mention this bot (natural loop breaker)
+/// - `All`: process all bot messages (capped at `MAX_CONSECUTIVE_BOT_TURNS`)
+///
+/// The bot's own messages are always ignored regardless of this setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AllowBots {
+    #[default]
+    Off,
+    Mentions,
+    All,
+}
+
+impl<'de> Deserialize<'de> for AllowBots {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.to_lowercase().as_str() {
+            "off" | "none" | "false" => Ok(Self::Off),
+            "mentions" => Ok(Self::Mentions),
+            "all" | "true" => Ok(Self::All),
+            other => Err(serde::de::Error::unknown_variant(other, &["off", "mentions", "all"])),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
-    pub discord: DiscordConfig,
+    pub discord: Option<DiscordConfig>,
+    pub slack: Option<SlackConfig>,
     pub agent: AgentConfig,
     #[serde(default)]
     pub pool: PoolConfig,
@@ -13,6 +42,77 @@ pub struct Config {
     pub reactions: ReactionsConfig,
     #[serde(default)]
     pub stt: SttConfig,
+    #[serde(default)]
+    pub outbound: OutboundConfig,
+}
+
+/// Controls outbound file attachments — the `![alt](/path)` markdown marker
+/// in agent responses that instructs the bot to upload a local file as a
+/// native chat attachment. Disabled by default; operators must explicitly
+/// opt in because this opens a path from the host filesystem to the chat
+/// channel.
+///
+/// See openabdev/openab#298 for the feature rationale and openabdev/openab#355
+/// for the security requirements this config implements.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OutboundConfig {
+    /// Master switch. Defaults to `false` so shipping this feature cannot
+    /// surprise existing deployments.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directories from which agents may send files. An outbound path must
+    /// canonicalize (symlinks + `..` resolved) to live under one of these
+    /// prefixes. Defaults to `["/tmp/", "/var/folders/"]` to preserve
+    /// behavior for operators upgrading from the prior hard-coded list.
+    #[serde(default = "default_outbound_allowed_dirs")]
+    pub allowed_dirs: Vec<String>,
+    /// Cap on file size per attachment, in megabytes. Discord's native
+    /// upload limit is 25 MB; Slack is 1 GB. Default matches Discord so
+    /// the feature is platform-safe out of the box.
+    #[serde(default = "default_outbound_max_size_mb")]
+    pub max_file_size_mb: u64,
+    /// Cap on attachments per single agent response. Guards against a single
+    /// agent message fanning out into hundreds of uploads.
+    #[serde(default = "default_outbound_max_per_message")]
+    pub max_per_message: usize,
+    /// Sliding-window cap on attachments per channel per minute. Guards
+    /// against a malfunctioning agent flooding a channel.
+    #[serde(default = "default_outbound_max_per_minute")]
+    pub max_per_minute_per_channel: usize,
+}
+
+impl Default for OutboundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_dirs: default_outbound_allowed_dirs(),
+            max_file_size_mb: default_outbound_max_size_mb(),
+            max_per_message: default_outbound_max_per_message(),
+            max_per_minute_per_channel: default_outbound_max_per_minute(),
+        }
+    }
+}
+
+impl OutboundConfig {
+    /// Return the size cap as bytes for internal comparison. Config is
+    /// expressed in MB for human ergonomics; callers that need to compare
+    /// against `std::fs::Metadata::len()` use this.
+    pub fn max_size_bytes(&self) -> u64 {
+        self.max_file_size_mb.saturating_mul(1024 * 1024)
+    }
+}
+
+fn default_outbound_allowed_dirs() -> Vec<String> {
+    vec!["/tmp/".into(), "/var/folders/".into()]
+}
+fn default_outbound_max_size_mb() -> u64 {
+    25
+}
+fn default_outbound_max_per_message() -> usize {
+    10
+}
+fn default_outbound_max_per_minute() -> usize {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,10 +144,104 @@ fn default_stt_base_url() -> String { "https://api.groq.com/openai/v1".into() }
 #[derive(Debug, Deserialize)]
 pub struct DiscordConfig {
     pub bot_token: String,
+    /// Explicit flag: true = allow all channels, false = check allowed_channels list.
+    /// When not set, auto-detected: non-empty list → false, empty list → true.
+    pub allow_all_channels: Option<bool>,
+    /// Explicit flag: true = allow all users, false = check allowed_users list.
+    /// When not set, auto-detected: non-empty list → false, empty list → true.
+    pub allow_all_users: Option<bool>,
     #[serde(default)]
     pub allowed_channels: Vec<String>,
     #[serde(default)]
     pub allowed_users: Vec<String>,
+    #[serde(default)]
+    pub allow_bot_messages: AllowBots,
+    /// When non-empty, only bot messages from these IDs pass the bot gate.
+    /// Combines with `allow_bot_messages`: the mode check runs first, then
+    /// the allowlist filters further. Empty = allow any bot (mode permitting).
+    /// Only relevant when `allow_bot_messages` is `"mentions"` or `"all"`;
+    /// ignored when `"off"` since all bot messages are rejected before this check.
+    #[serde(default)]
+    pub trusted_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_user_messages: AllowUsers,
+    /// Max consecutive bot turns (without human intervention) before throttling.
+    /// Human message resets the counter. Default: 20.
+    #[serde(default = "default_max_bot_turns")]
+    pub max_bot_turns: u32,
+    /// Absolute paths injected into a `<shared_memory>` block at the start of
+    /// every agent prompt — useful for pointing the agent at a `MEMORY.md`, a
+    /// daily-notes directory, or a project-briefs file. Empty (default) skips
+    /// the injection entirely.
+    #[serde(default)]
+    pub memory_paths: Vec<String>,
+    /// When true, inject a `<discord_capabilities>` block into every prompt
+    /// documenting the `![alt](/path)` outbound attachment syntax and allowed
+    /// path prefixes. Default false — only turn on for deployments that want
+    /// the agent to proactively send files back.
+    #[serde(default)]
+    pub inject_capabilities: bool,
+    /// When true, messages starting with `!sh ` short-circuit ACP and run a
+    /// shell command on the host, returning the output as a reply. DANGEROUS:
+    /// this is effectively an authenticated shell for anyone in
+    /// `allowed_users`. Default false.
+    #[serde(default)]
+    pub allow_host_shell: bool,
+}
+
+fn default_max_bot_turns() -> u32 { 20 }
+
+/// Controls whether the bot responds to user messages in threads without @mention.
+///
+/// - `Involved` (default): respond to thread messages only if the bot has participated
+///   in the thread (posted at least one message, or the thread parent @mentions the bot).
+///   Channel/MPDM messages always require @mention. DMs always process (implicit mention).
+/// - `Mentions`: always require @mention, even in threads the bot is participating in.
+/// - `MultibotMentions`: same as `Involved` in single-bot threads; falls back to `Mentions`
+///   when other bots have also posted in the thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AllowUsers {
+    #[default]
+    Involved,
+    Mentions,
+    MultibotMentions,
+}
+
+impl<'de> Deserialize<'de> for AllowUsers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.to_lowercase().replace('-', "_").as_str() {
+            "involved" => Ok(Self::Involved),
+            "mentions" => Ok(Self::Mentions),
+            "multibot_mentions" => Ok(Self::MultibotMentions),
+            other => Err(serde::de::Error::unknown_variant(other, &["involved", "mentions", "multibot-mentions"])),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SlackConfig {
+    pub bot_token: String,
+    pub app_token: String,
+    /// Explicit flag: true = allow all channels, false = check allowed_channels list.
+    /// When not set, auto-detected: non-empty list → false, empty list → true.
+    pub allow_all_channels: Option<bool>,
+    /// Explicit flag: true = allow all users, false = check allowed_users list.
+    /// When not set, auto-detected: non-empty list → false, empty list → true.
+    pub allow_all_users: Option<bool>,
+    #[serde(default)]
+    pub allowed_channels: Vec<String>,
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    #[serde(default)]
+    pub allow_bot_messages: AllowBots,
+    /// Bot User IDs (U...) allowed to interact when allow_bot_messages is
+    /// "mentions" or "all". Find via Slack UI: click bot profile → Copy member ID.
+    /// Empty = allow any bot (mode permitting).
+    #[serde(default)]
+    pub trusted_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_user_messages: AllowUsers,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +311,7 @@ pub struct ReactionTiming {
 
 fn default_working_dir() -> String { "/tmp".into() }
 fn default_max_sessions() -> usize { 10 }
-fn default_ttl_hours() -> u64 { 24 }
+fn default_ttl_hours() -> u64 { 4 }
 fn default_true() -> bool { true }
 
 fn emoji_queued() -> String { "👀".into() }
@@ -171,6 +365,12 @@ impl Default for ReactionTiming {
 }
 
 // --- loading ---
+
+/// Resolve an allow_all flag: if explicitly set, use it; otherwise infer from the list.
+/// Non-empty list → false (respect the list), empty list → true (allow all).
+pub fn resolve_allow_all(flag: Option<bool>, list: &[String]) -> bool {
+    flag.unwrap_or(list.is_empty())
+}
 
 fn expand_env_vars(raw: &str) -> String {
     let re = Regex::new(r"\$\{(\w+)\}").unwrap();

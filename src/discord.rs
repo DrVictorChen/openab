@@ -1,174 +1,622 @@
-use crate::acp::{classify_notification, AcpEvent, ContentBlock, SessionPool};
-use crate::config::{ReactionsConfig, SttConfig};
-use crate::error_display::{format_coded_error, format_user_error};
+use crate::acp::ContentBlock;
+use crate::acp::protocol::ConfigOption;
+use crate::adapter::{AdapterRouter, ChatAdapter, ChannelRef, MessageRef, SenderContext};
+use crate::config::{AllowBots, AllowUsers, SttConfig};
 use crate::format;
-use crate::reactions::StatusReactionController;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
-use image::ImageReader;
-use std::io::Cursor;
+use crate::media;
+use async_trait::async_trait;
 use std::sync::LazyLock;
-use serenity::async_trait;
-use serenity::model::channel::{Attachment, Message, ReactionType};
+use serenity::builder::{
+    CreateActionRow,
+    CreateAttachment,
+    CreateCommand,
+    CreateInteractionResponse,
+    CreateInteractionResponseMessage,
+    CreateMessage,
+    CreateSelectMenu,
+    CreateSelectMenuKind,
+    CreateSelectMenuOption,
+    CreateThread,
+};
+use serenity::http::Http;
+use serenity::model::application::{ComponentInteractionDataKind, Interaction};
+use serenity::model::channel::{AutoArchiveDuration, Message, ReactionType};
 use serenity::model::gateway::Ready;
-use serenity::model::id::{ChannelId, MessageId};
+use serenity::model::id::{ChannelId, MessageId, UserId};
 use serenity::prelude::*;
-use std::collections::HashSet;
-use std::sync::Arc;
-use tokio::process::Command;
-use tokio::sync::watch;
-use tokio::time::timeout;
-use tracing::{debug, error, info, warn};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use tracing::{debug, error, info};
 
-/// Reusable HTTP client for downloading Discord attachments.
-/// Built once with a 30s timeout and rustls TLS (no native-tls deps).
-static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .expect("static HTTP client must build")
-});
+/// Hard cap on consecutive bot messages in a channel or thread.
+/// Prevents runaway loops between multiple bots in "all" mode.
+const MAX_CONSECUTIVE_BOT_TURNS: u8 = 10;
 
-pub struct Handler {
-    pub pool: Arc<SessionPool>,
-    pub allowed_channels: HashSet<u64>,
-    pub allowed_users: HashSet<u64>,
-    pub reactions_config: ReactionsConfig,
-    pub stt_config: SttConfig,
+/// Absolute per-thread cap on bot turns. Cannot be overridden by config or human intervention.
+const HARD_BOT_TURN_LIMIT: u32 = 100;
+
+/// Maximum entries in the participation cache before eviction.
+const PARTICIPATION_CACHE_MAX: usize = 1000;
+
+// --- DiscordAdapter: implements ChatAdapter for Discord via serenity ---
+
+pub struct DiscordAdapter {
+    http: Arc<Http>,
+}
+
+impl DiscordAdapter {
+    pub fn new(http: Arc<Http>) -> Self {
+        Self { http }
+    }
 }
 
 #[async_trait]
+impl ChatAdapter for DiscordAdapter {
+    fn platform(&self) -> &'static str {
+        "discord"
+    }
+
+    fn message_limit(&self) -> usize {
+        2000
+    }
+
+    async fn send_message(&self, channel: &ChannelRef, content: &str) -> anyhow::Result<MessageRef> {
+        let ch_id: u64 = channel.channel_id.parse()?;
+        let msg = ChannelId::new(ch_id).say(&self.http, content).await?;
+        Ok(MessageRef {
+            channel: channel.clone(),
+            message_id: msg.id.to_string(),
+        })
+    }
+
+    async fn create_thread(
+        &self,
+        channel: &ChannelRef,
+        trigger_msg: &MessageRef,
+        title: &str,
+    ) -> anyhow::Result<ChannelRef> {
+        let ch_id: u64 = channel.channel_id.parse()?;
+        let msg_id: u64 = trigger_msg.message_id.parse()?;
+        let thread = ChannelId::new(ch_id)
+            .create_thread_from_message(
+                &self.http,
+                MessageId::new(msg_id),
+                CreateThread::new(title).auto_archive_duration(AutoArchiveDuration::OneDay),
+            )
+            .await?;
+        Ok(ChannelRef {
+            platform: "discord".into(),
+            channel_id: thread.id.to_string(),
+            thread_id: None,
+            parent_id: Some(channel.channel_id.clone()),
+        })
+    }
+
+    async fn add_reaction(&self, msg: &MessageRef, emoji: &str) -> anyhow::Result<()> {
+        let ch_id: u64 = msg.channel.channel_id.parse()?;
+        let msg_id: u64 = msg.message_id.parse()?;
+        self.http
+            .create_reaction(
+                ChannelId::new(ch_id),
+                MessageId::new(msg_id),
+                &ReactionType::Unicode(emoji.to_string()),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn remove_reaction(&self, msg: &MessageRef, emoji: &str) -> anyhow::Result<()> {
+        let ch_id: u64 = msg.channel.channel_id.parse()?;
+        let msg_id: u64 = msg.message_id.parse()?;
+        self.http
+            .delete_reaction_me(
+                ChannelId::new(ch_id),
+                MessageId::new(msg_id),
+                &ReactionType::Unicode(emoji.to_string()),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_file_attachments(
+        &self,
+        channel: &ChannelRef,
+        paths: &[std::path::PathBuf],
+    ) -> anyhow::Result<()> {
+        let ch_id: u64 = channel.channel_id.parse()?;
+        for path in paths {
+            match CreateAttachment::path(path).await {
+                Ok(file) => {
+                    let msg = CreateMessage::new().add_file(file);
+                    if let Err(e) = ChannelId::new(ch_id).send_message(&self.http, msg).await {
+                        tracing::warn!(path = %path.display(), error = %e, "outbound: discord upload failed");
+                    } else {
+                        info!(path = %path.display(), "outbound: attachment sent");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "outbound: failed to read file");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// --- Handler: serenity EventHandler that delegates to AdapterRouter ---
+
+pub struct Handler {
+    pub router: Arc<AdapterRouter>,
+    pub allow_all_channels: bool,
+    pub allow_all_users: bool,
+    pub allowed_channels: HashSet<u64>,
+    pub allowed_users: HashSet<u64>,
+    pub stt_config: SttConfig,
+    pub adapter: OnceLock<Arc<dyn ChatAdapter>>,
+    pub allow_bot_messages: AllowBots,
+    pub trusted_bot_ids: HashSet<u64>,
+    pub allow_user_messages: AllowUsers,
+    /// Positive-only cache: thread channel_id → cached_at for threads where bot has participated.
+    pub participated_threads: tokio::sync::Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Positive-only cache: thread channel_id → cached_at for threads where other bots have posted.
+    /// Like participation, a thread becoming multi-bot is irreversible (bot messages don't disappear).
+    pub multibot_threads: tokio::sync::Mutex<HashMap<String, tokio::time::Instant>>,
+    /// TTL for participation cache entries (from pool.session_ttl_hours).
+    pub session_ttl: std::time::Duration,
+    /// Configurable soft limit on bot turns per thread (reset by human message).
+    pub max_bot_turns: u32,
+    /// Per-thread bot turn tracker. Both counters reset on human msg.
+    pub bot_turns: tokio::sync::Mutex<BotTurnTracker>,
+    /// See `DiscordConfig::memory_paths` — empty means no `<shared_memory>`
+    /// block is injected.
+    pub memory_paths: Vec<String>,
+    /// See `DiscordConfig::inject_capabilities` — toggles the
+    /// `<discord_capabilities>` block describing `![alt](/path)` syntax.
+    pub inject_capabilities: bool,
+    /// See `DiscordConfig::allow_host_shell` — enables the `!sh` bypass.
+    pub allow_host_shell: bool,
+}
+
+impl Handler {
+    /// Check if the bot has participated in a Discord thread, and whether
+    /// other bots have also posted in it.
+    /// Returns `(involved, other_bot_present)`.
+    /// Fail-closed: returns `(false, false)` on API error.
+    /// Caches positive results only (both participation and multi-bot status are irreversible).
+    async fn bot_participated_in_thread(
+        &self,
+        http: &Http,
+        channel_id: ChannelId,
+        bot_id: UserId,
+    ) -> (bool, bool) {
+        let key = channel_id.to_string();
+
+        // Check positive caches
+        let cached_involved = {
+            let cache = self.participated_threads.lock().await;
+            cache.get(&key).is_some_and(|ts| ts.elapsed() < self.session_ttl)
+        };
+        let cached_multibot = {
+            let cache = self.multibot_threads.lock().await;
+            cache.get(&key).is_some_and(|ts| ts.elapsed() < self.session_ttl)
+        };
+
+        // Both cached → skip fetch entirely
+        // With early detection from msg.author, multibot_threads is populated
+        // eagerly — no need to fetch just to check for other bots.
+        if cached_involved {
+            return (true, cached_multibot);
+        }
+
+        // Fetch recent messages
+        let messages = match channel_id
+            .messages(http, serenity::builder::GetMessages::new().limit(200))
+            .await
+        {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                tracing::warn!(
+                    channel_id = %channel_id,
+                    error = %e,
+                    "failed to fetch thread messages for participation check, rejecting (fail-closed)"
+                );
+                return (false, false);
+            }
+        };
+
+        let involved = cached_involved || messages.iter().any(|m| m.author.id == bot_id);
+        let other_bot_present = cached_multibot || messages.iter().any(|m| m.author.bot && m.author.id != bot_id);
+
+        if involved && !cached_involved {
+            let mut cache = self.participated_threads.lock().await;
+            cache.insert(key.clone(), tokio::time::Instant::now());
+
+            // Evict if over capacity
+            if cache.len() > PARTICIPATION_CACHE_MAX {
+                cache.retain(|_, ts| ts.elapsed() < self.session_ttl);
+                if cache.len() > PARTICIPATION_CACHE_MAX {
+                    let mut entries: Vec<_> = cache.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                    entries.sort_by_key(|(_, ts)| *ts);
+                    let evict_count = entries.len() / 2;
+                    for (k, _) in entries.into_iter().take(evict_count) {
+                        cache.remove(&k);
+                    }
+                }
+            }
+        }
+
+        if other_bot_present && !cached_multibot {
+            let mut cache = self.multibot_threads.lock().await;
+            cache.insert(key, tokio::time::Instant::now());
+
+            if cache.len() > PARTICIPATION_CACHE_MAX {
+                cache.retain(|_, ts| ts.elapsed() < self.session_ttl);
+                if cache.len() > PARTICIPATION_CACHE_MAX {
+                    let mut entries: Vec<_> = cache.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                    entries.sort_by_key(|(_, ts)| *ts);
+                    let evict_count = entries.len() / 2;
+                    for (k, _) in entries.into_iter().take(evict_count) {
+                        cache.remove(&k);
+                    }
+                }
+            }
+        }
+
+        (involved, other_bot_present)
+    }
+}
+
+#[serenity::async_trait]
 impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
-        if msg.author.bot {
+        let bot_id = ctx.cache.current_user().id;
+
+        // Early multibot detection: cache that another bot is present.
+        // Runs before self-check and bot gating so we always detect other bots. (#481)
+        if msg.author.bot && msg.author.id != bot_id {
+            let key = msg.channel_id.to_string();
+            let mut cache = self.multibot_threads.lock().await;
+            cache.entry(key).or_insert_with(tokio::time::Instant::now);
+        }
+
+        // Bot turn counting: runs before self-check so ALL bot messages
+        // (including own) count toward the per-thread limit. This means
+        // soft_limit=20 = 20 total bot messages in the thread (~10 per bot
+        // in a two-bot ping-pong). (#483)
+        {
+            let thread_key = msg.channel_id.to_string();
+            let mut tracker = self.bot_turns.lock().await;
+            if msg.author.bot {
+                match tracker.on_bot_message(&thread_key) {
+                    TurnResult::HardLimit => {
+                        tracing::warn!(channel_id = %msg.channel_id, "hard bot turn limit reached");
+                        if msg.author.id != bot_id {
+                            let _ = msg.channel_id.say(
+                                &ctx.http,
+                                format!("🛑 Hard bot turn limit reached ({HARD_BOT_TURN_LIMIT}). A human must reply to continue."),
+                            ).await;
+                        }
+                        return;
+                    }
+                    TurnResult::Stopped => return,
+                    TurnResult::SoftLimit(n) => {
+                        tracing::info!(channel_id = %msg.channel_id, turns = n, max = self.max_bot_turns, "soft bot turn limit reached");
+                        if msg.author.id != bot_id {
+                            let _ = msg.channel_id.say(
+                                &ctx.http,
+                                format!("⚠️ Bot turn limit reached ({n}/{}). A human must reply in this thread to continue bot-to-bot conversation.", self.max_bot_turns),
+                            ).await;
+                        }
+                        return;
+                    }
+                    TurnResult::Throttled => return,
+                    TurnResult::Ok => {}
+                }
+            } else {
+                tracker.on_human_message(&thread_key);
+            }
+        }
+
+        // Ignore own messages (after counting toward bot turns above)
+        if msg.author.id == bot_id {
             return;
         }
 
-        let bot_id = ctx.cache.current_user().id;
+        let adapter = self.adapter.get_or_init(|| {
+            Arc::new(DiscordAdapter::new(ctx.http.clone()))
+        }).clone();
 
         let channel_id = msg.channel_id.get();
         let in_allowed_channel =
-            self.allowed_channels.is_empty() || self.allowed_channels.contains(&channel_id);
+            self.allow_all_channels || self.allowed_channels.contains(&channel_id);
 
         let is_mentioned = msg.mentions_user_id(bot_id)
-            || msg.content.contains(&format!("<@{}>", bot_id))
-            || msg.mention_roles.iter().any(|r| msg.content.contains(&format!("<@&{}>", r)));
+            || msg.content.contains(&format!("<@{}>", bot_id));
 
-        let in_thread = if !in_allowed_channel {
+        // Bot message gating (from upstream #321)
+        if msg.author.bot {
+            match self.allow_bot_messages {
+                AllowBots::Off => return,
+                AllowBots::Mentions => if !is_mentioned { return; },
+                AllowBots::All => {
+                    let cap = MAX_CONSECUTIVE_BOT_TURNS as usize;
+                    let history = ctx.cache.channel_messages(msg.channel_id)
+                        .map(|msgs| {
+                            let mut recent: Vec<_> = msgs.iter()
+                                .filter(|(mid, _)| **mid < msg.id)
+                                .map(|(_, m)| m.clone())
+                                .collect();
+                            recent.sort_unstable_by_key(|m| std::cmp::Reverse(m.id));
+                            recent.truncate(cap);
+                            recent
+                        })
+                        .filter(|msgs| !msgs.is_empty());
+
+                    let recent = if let Some(cached) = history {
+                        cached
+                    } else {
+                        match msg.channel_id
+                            .messages(&ctx.http, serenity::builder::GetMessages::new().before(msg.id).limit(MAX_CONSECUTIVE_BOT_TURNS))
+                            .await
+                        {
+                            Ok(msgs) => msgs,
+                            Err(e) => {
+                                tracing::warn!(channel_id = %msg.channel_id, error = %e, "failed to fetch history for bot turn cap, rejecting (fail-closed)");
+                                return;
+                            }
+                        }
+                    };
+
+                    let consecutive_bot = recent.iter()
+                        .take_while(|m| m.author.bot && m.author.id != bot_id)
+                        .count();
+                    if consecutive_bot >= cap {
+                        tracing::warn!(channel_id = %msg.channel_id, cap, "bot turn cap reached, ignoring");
+                        return;
+                    }
+                },
+            }
+
+            if !self.trusted_bot_ids.is_empty() && !self.trusted_bot_ids.contains(&msg.author.id.get()) {
+                tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
+                return;
+            }
+        }
+
+        // Thread detection: check if the message is in a thread whose parent
+        // is an allowed channel, and whether the bot owns that thread.
+        let (in_thread, bot_owns_thread) = if !in_allowed_channel {
             match msg.channel_id.to_channel(&ctx.http).await {
                 Ok(serenity::model::channel::Channel::Guild(gc)) => {
-                    let result = gc
+                    let parent_allowed = self.allow_all_channels || gc
                         .parent_id
                         .is_some_and(|pid| self.allowed_channels.contains(&pid.get()));
-                    tracing::debug!(channel_id = %msg.channel_id, parent_id = ?gc.parent_id, result, "thread check");
-                    result
+                    let owned = gc.owner_id.is_some_and(|oid| oid == bot_id);
+                    tracing::debug!(
+                        channel_id = %msg.channel_id,
+                        parent_id = ?gc.parent_id,
+                        owner_id = ?gc.owner_id,
+                        parent_allowed,
+                        bot_owns = owned,
+                        "thread check"
+                    );
+                    (parent_allowed, owned)
                 }
                 Ok(other) => {
                     tracing::debug!(channel_id = %msg.channel_id, kind = ?other, "not a guild channel");
-                    false
+                    (false, false)
                 }
                 Err(e) => {
                     tracing::debug!(channel_id = %msg.channel_id, error = %e, "to_channel failed");
-                    false
+                    (false, false)
                 }
             }
         } else {
-            false
+            (false, false)
         };
 
         if !in_allowed_channel && !in_thread {
             return;
         }
-        if !in_thread && !is_mentioned {
-            return;
-        }
 
-        if !self.allowed_users.is_empty() && !self.allowed_users.contains(&msg.author.id.get()) {
-            tracing::info!(user_id = %msg.author.id, "denied user, ignoring");
-            if let Err(e) = msg.react(&ctx.http, ReactionType::Unicode("🚫".into())).await {
-                tracing::warn!(error = %e, "failed to react with 🚫");
-            }
-            return;
-        }
-
-        let prompt_raw = if is_mentioned {
-            strip_mention(&msg.content)
-        } else {
-            msg.content.trim().to_string()
-        };
-        let has_attachments = !msg.attachments.is_empty();
-
-        // No text and no image attachments → skip to avoid wasting session slots
-        if prompt_raw.is_empty() && !has_attachments {
-            return;
-        }
-
-        let prompt = expand_special_aliases(&prompt_raw);
-
-        // Build content blocks: text + image attachments
-        let mut content_blocks = vec![];
-
-        // Inject structured sender context so the downstream CLI can identify who sent the message
-        let display_name = msg.member.as_ref()
-            .and_then(|m| m.nick.as_ref())
-            .unwrap_or(&msg.author.name);
-        let sender_ctx = serde_json::json!({
-            "schema": "openab.sender.v1",
-            "sender_id": msg.author.id.to_string(),
-            "sender_name": msg.author.name,
-            "display_name": display_name,
-            "channel": "discord",
-            "channel_id": msg.channel_id.to_string(),
-            "is_bot": msg.author.bot,
-        });
-        let prompt_with_sender = format!(
-            "<sender_context>\n{}\n</sender_context>\n\n<shared_memory>\nShared long-term memory: /Users/weiming/workspace/MEMORY.md (symlink to canonical)\nShared daily memory directory: /Users/weiming/workspace/memory/ (symlink to canonical)\nWhen asked to remember/update context, write to those files (append for daily notes, curate for long-term memory).\n</shared_memory>\n\n{}", 
-            serde_json::to_string(&sender_ctx).unwrap(),
-            prompt
-        );
-
-        // Add text block (always, even if empty, we still send for sender context)
-        content_blocks.push(ContentBlock::Text {
-            text: prompt_with_sender.clone(),
-        });
-
-        // Process attachments: route by content type (audio → STT, image → encode)
-        if !msg.attachments.is_empty() {
-            for attachment in &msg.attachments {
-                if is_audio_attachment(attachment) {
-                    if self.stt_config.enabled {
-                        if let Some(transcript) = download_and_transcribe(attachment, &self.stt_config).await {
-                            debug!(filename = %attachment.filename, chars = transcript.len(), "voice transcript injected");
-                            content_blocks.insert(0, ContentBlock::Text {
-                                text: format!("[Voice message transcript]: {transcript}"),
-                            });
-                        }
-                    } else {
-                        debug!(filename = %attachment.filename, "skipping audio attachment (STT disabled)");
+        // User message gating (mirrors Slack's AllowUsers logic).
+        // Mentions: always require @mention, even in bot's own threads.
+        // Involved (default): skip @mention if the bot owns the thread
+        //   (Option A) OR has previously posted in it (Option B).
+        // MultibotMentions: same as Involved, but if other bots are also
+        //   in the thread, require @mention to avoid all bots responding.
+        if !is_mentioned {
+            match self.allow_user_messages {
+                AllowUsers::Mentions => return,
+                AllowUsers::Involved => {
+                    if !in_thread {
+                        return;
                     }
-                } else if let Some(content_block) = download_and_encode_image(attachment).await {
-                    debug!(url = %attachment.url, filename = %attachment.filename, "adding image attachment");
-                    content_blocks.push(content_block);
+                    let (involved, _) = if bot_owns_thread {
+                        (true, false) // other_bot_present not needed for Involved mode
+                    } else {
+                        self.bot_participated_in_thread(&ctx.http, msg.channel_id, bot_id)
+                            .await
+                    };
+                    if !involved {
+                        tracing::debug!(channel_id = %msg.channel_id, "bot not involved in thread, ignoring");
+                        return;
+                    }
+                }
+                AllowUsers::MultibotMentions => {
+                    if !in_thread {
+                        return;
+                    }
+                    let (involved, other_bot) = if bot_owns_thread {
+                        // Still need to check for other bots
+                        let (_, other) = self
+                            .bot_participated_in_thread(&ctx.http, msg.channel_id, bot_id)
+                            .await;
+                        (true, other)
+                    } else {
+                        self.bot_participated_in_thread(&ctx.http, msg.channel_id, bot_id)
+                            .await
+                    };
+                    if !involved {
+                        tracing::debug!(channel_id = %msg.channel_id, "bot not involved in thread, ignoring");
+                        return;
+                    }
+                    if other_bot {
+                        tracing::debug!(channel_id = %msg.channel_id, "multi-bot thread, requiring @mention");
+                        return;
+                    }
                 }
             }
         }
 
+        if !self.allow_all_users && !self.allowed_users.contains(&msg.author.id.get()) {
+            tracing::info!(user_id = %msg.author.id, "denied user, ignoring");
+            let msg_ref = discord_msg_ref(&msg);
+            let _ = adapter.add_reaction(&msg_ref, "🚫").await;
+            return;
+        }
+
+        let prompt = resolve_mentions(&msg.content, bot_id);
+
+        // No text and no attachments → skip
+        if prompt.is_empty() && msg.attachments.is_empty() {
+            return;
+        }
+
+        // Host shell bypass: `!sh <cmd>` (or a Chinese/English natural-language
+        // variant like `請執行 launchctl list`) short-circuits ACP and runs a
+        // local shell command. Gated by `allow_host_shell` in config AND by
+        // the regular `allowed_users` allowlist (already checked above).
+        if self.allow_host_shell {
+            if let Some((cmd, via)) =
+                crate::host_shell::resolve(&msg.content, &prompt)
+            {
+                info!(len = cmd.len(), %via, "host shell bypass");
+
+                // Resolve thread before sending.
+                let thread_channel = if in_thread {
+                    ChannelRef {
+                        platform: "discord".into(),
+                        channel_id: msg.channel_id.get().to_string(),
+                        thread_id: None,
+                        parent_id: None,
+                    }
+                } else {
+                    match get_or_create_thread(&ctx, &adapter, &msg, &prompt).await {
+                        Ok(ch) => ch,
+                        Err(e) => {
+                            error!("failed to create thread for host shell bypass: {e}");
+                            return;
+                        }
+                    }
+                };
+
+                let body = crate::host_shell::execute(cmd, via, None).await;
+                if let Err(e) = adapter.send_message(&thread_channel, &body).await {
+                    error!("failed to send host shell bypass output: {e}");
+                }
+                return;
+            }
+        }
+
+        let display_name = msg
+            .member
+            .as_ref()
+            .and_then(|m| m.nick.as_ref())
+            .unwrap_or(&msg.author.name);
+        let sender = SenderContext {
+            schema: "openab.sender.v1".into(),
+            sender_id: msg.author.id.to_string(),
+            sender_name: msg.author.name.clone(),
+            display_name: display_name.to_string(),
+            channel: "discord".into(),
+            channel_id: msg.channel_id.to_string(),
+            thread_id: None,
+            is_bot: msg.author.bot,
+        };
+
+        // Build extra content blocks from attachments (images, audio, files)
+        let mut extra_blocks = Vec::new();
+        let mut non_media_attachments: Vec<media::AttachmentSpec> = Vec::new();
+        for attachment in &msg.attachments {
+            let mime = attachment.content_type.as_deref().unwrap_or("");
+            if media::is_audio_mime(mime) {
+                if self.stt_config.enabled {
+                    let mime_clean = mime.split(';').next().unwrap_or(mime).trim();
+                    if let Some(transcript) = media::download_and_transcribe(
+                        &attachment.url,
+                        &attachment.filename,
+                        mime_clean,
+                        u64::from(attachment.size),
+                        &self.stt_config,
+                        None,
+                    ).await {
+                        debug!(filename = %attachment.filename, chars = transcript.len(), "voice transcript injected");
+                        extra_blocks.insert(0, ContentBlock::Text {
+                            text: format!("[Voice message transcript]: {transcript}"),
+                        });
+                    }
+                } else {
+                    tracing::warn!(filename = %attachment.filename, "skipping audio attachment (STT disabled)");
+                    let msg_ref = discord_msg_ref(&msg);
+                    let _ = adapter.add_reaction(&msg_ref, "🎤").await;
+                }
+            } else if let Some(block) = media::download_and_encode_image(
+                &attachment.url,
+                attachment.content_type.as_deref(),
+                &attachment.filename,
+                u64::from(attachment.size),
+                None,
+            ).await {
+                debug!(url = %attachment.url, filename = %attachment.filename, "adding image attachment");
+                extra_blocks.push(block);
+            } else {
+                // Neither image nor audio — download to /tmp/openab_attachments/
+                // and include the file path in a trailing text block so the
+                // agent can read it from disk (PDFs, tarballs, logs, etc.).
+                non_media_attachments.push(media::AttachmentSpec {
+                    url: &attachment.url,
+                    filename: &attachment.filename,
+                    size: u64::from(attachment.size),
+                    content_type: attachment.content_type.as_deref(),
+                });
+            }
+        }
+        if !non_media_attachments.is_empty() {
+            let session_key = msg.channel_id.get().to_string();
+            let lines = media::download_non_media_attachments(&session_key, &non_media_attachments).await;
+            if !lines.is_empty() {
+                extra_blocks.push(ContentBlock::Text {
+                    text: format!("Attached files:\n{}", lines.join("\n")),
+                });
+            }
+        }
+
+        // Prepend shared_memory / discord_capabilities preamble blocks.
+        // AdapterRouter places all `ContentBlock::Text` extras before the main
+        // prompt, so we insert at the front so system preamble leads the
+        // conversation, before user-provided transcripts and images.
+        if let Some(preamble) = build_preamble(&self.memory_paths, self.inject_capabilities) {
+            extra_blocks.insert(0, ContentBlock::Text { text: preamble });
+        }
+
         tracing::debug!(
-            text_len = prompt_with_sender.len(),
+            num_extra_blocks = extra_blocks.len(),
             num_attachments = msg.attachments.len(),
             in_thread,
             "processing"
         );
 
-        // Note: image-only messages (no text) are intentionally allowed since
-        // prompt_with_sender always includes the non-empty sender_context XML.
-        // The guard above (prompt.is_empty() && no attachments) handles stickers/embeds.
-
-        let thread_id = if in_thread {
-            msg.channel_id.get()
+        let thread_channel = if in_thread {
+            ChannelRef {
+                platform: "discord".into(),
+                channel_id: msg.channel_id.get().to_string(),
+                thread_id: None,
+                parent_id: None,
+            }
         } else {
-            match get_or_create_thread(&ctx, &msg, &prompt).await {
-                Ok(id) => id,
+            match get_or_create_thread(&ctx, &adapter, &msg, &prompt).await {
+                Ok(ch) => ch,
                 Err(e) => {
                     error!("failed to create thread: {e}");
                     return;
@@ -176,989 +624,679 @@ impl EventHandler for Handler {
             }
         };
 
-        let thread_channel = ChannelId::new(thread_id);
+        let trigger_msg = discord_msg_ref(&msg);
 
-        let thinking_msg = match thread_channel.say(&ctx.http, "...").await {
-            Ok(m) => m,
-            Err(e) => {
-                error!("failed to post: {e}");
-                return;
+        let router = self.router.clone();
+        tokio::spawn(async move {
+            let sender_json = serde_json::to_string(&sender).unwrap();
+            if let Err(e) = router
+                .handle_message(&adapter, &thread_channel, &sender_json, &prompt, extra_blocks, &trigger_msg)
+                .await
+            {
+                error!("handle_message error: {e}");
             }
-        };
-
-        // Fast-path: host shell (bypass Cursor ACP Terminal — avoids `outcome` undefined bugs).
-        //
-        // - Explicit: `!sh <command>` (any whitespace after `!sh`; case-insensitive)
-        // - Implicit: e.g. `請執行 launchctl list | head` or a line that starts with a known shell utility
-        if let Some((cmd, via)) = resolve_host_shell_bypass(&prompt_raw, &prompt) {
-            let cmd = cmd.trim();
-            if cmd.is_empty() {
-                let _ = edit(&ctx, thread_channel, thinking_msg.id, "⚠️ 用法：`!sh <command>`").await;
-                return;
-            }
-
-            info!(len = cmd.len(), %via, "host shell bypass");
-
-            // Run through bash so pipes/redirects work.
-            let fut = Command::new("/bin/bash")
-                .arg("-lc")
-                .arg(cmd)
-                .current_dir("/Users/weiming/workspace/openab/deploy-multi")
-                .output();
-
-            let out = match timeout(std::time::Duration::from_secs(15), fut).await {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => {
-                    let _ = edit(
-                        &ctx,
-                        thread_channel,
-                        thinking_msg.id,
-                        &format!("⚠️ host shell 執行失敗（{via}）：{e}"),
-                    )
-                    .await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = edit(
-                        &ctx,
-                        thread_channel,
-                        thinking_msg.id,
-                        &format!("⚠️ host shell 執行逾時（15s）（{via}）"),
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            let mut text = String::new();
-            if !out.stdout.is_empty() {
-                text.push_str(&String::from_utf8_lossy(&out.stdout));
-            }
-            if !out.stderr.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&String::from_utf8_lossy(&out.stderr));
-            }
-            if text.trim().is_empty() {
-                text = "(no output)".to_string();
-            }
-
-            let mut body = format!(
-                "✅ host shell（{via}）exit_code={}\n\n```{}\n```",
-                out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
-                text.trim_end()
-            );
-            if body.len() > 1900 {
-                body.truncate(1900);
-                body.push_str("\n…(truncated)\n…\n```");
-            }
-
-            let _ = edit(&ctx, thread_channel, thinking_msg.id, &body).await;
-            return;
-        }
-
-        let thread_key = thread_id.to_string();
-        if let Err(e) = self.pool.get_or_create(&thread_key).await {
-            let msg = format_user_error(&e.to_string());
-            let _ = edit(&ctx, thread_channel, thinking_msg.id, &format!("⚠️ {}", msg)).await;
-            error!("pool error: {e}");
-            return;
-        }
-
-        // Create reaction controller on the user's original message
-        let reactions = Arc::new(StatusReactionController::new(
-            self.reactions_config.enabled,
-            ctx.http.clone(),
-            msg.channel_id,
-            msg.id,
-            self.reactions_config.emojis.clone(),
-            self.reactions_config.timing.clone(),
-        ));
-        reactions.set_queued().await;
-
-        // Download non-image attachments to local temp dir and append file paths
-        // to the text content block so the agent can access them by path.
-        // (Image attachments are already handled above as base64 content blocks.)
-        if has_attachments {
-            let attachment_lines = download_attachments(&msg.attachments, &thread_key).await;
-            if !attachment_lines.is_empty() {
-                let suffix = format!("\n\nAttached files:\n{}", attachment_lines.join("\n"));
-                // Update the first text content block to include attachment paths
-                if let Some(ContentBlock::Text { text }) = content_blocks.first_mut() {
-                    text.push_str(&suffix);
-                }
-            }
-        }
-
-        // Stream prompt with live edits (pass content blocks instead of just text)
-        let result = stream_prompt(
-            &self.pool,
-            &thread_key,
-            content_blocks,
-            &ctx,
-            thread_channel,
-            thinking_msg.id,
-            reactions.clone(),
-        )
-        .await;
-
-        match &result {
-            Ok(()) => reactions.set_done().await,
-            Err(_) => reactions.set_error().await,
-        }
-
-        // Hold emoji briefly then clear
-        let hold_ms = if result.is_ok() {
-            self.reactions_config.timing.done_hold_ms
-        } else {
-            self.reactions_config.timing.error_hold_ms
-        };
-        if self.reactions_config.remove_after_reply {
-            let reactions = reactions;
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
-                reactions.clear().await;
-            });
-        }
-
-        if let Err(e) = result {
-            let _ = edit(&ctx, thread_channel, thinking_msg.id, &format!("⚠️ {e}")).await;
-        }
-    }
-
-    async fn ready(&self, _ctx: Context, ready: Ready) {
-        info!(user = %ready.user.name, "discord bot connected");
-    }
-}
-
-/// Check if an attachment is an audio file (voice messages are typically audio/ogg).
-fn is_audio_attachment(attachment: &serenity::model::channel::Attachment) -> bool {
-    let mime = attachment.content_type.as_deref().unwrap_or("");
-    mime.starts_with("audio/")
-}
-
-/// Download an audio attachment and transcribe it via the configured STT provider.
-async fn download_and_transcribe(
-    attachment: &serenity::model::channel::Attachment,
-    stt_config: &SttConfig,
-) -> Option<String> {
-    const MAX_SIZE: u64 = 25 * 1024 * 1024; // 25 MB (Whisper API limit)
-
-    if u64::from(attachment.size) > MAX_SIZE {
-        error!(filename = %attachment.filename, size = attachment.size, "audio exceeds 25MB limit");
-        return None;
-    }
-
-    let resp = HTTP_CLIENT.get(&attachment.url).send().await.ok()?;
-    if !resp.status().is_success() {
-        error!(url = %attachment.url, status = %resp.status(), "audio download failed");
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?.to_vec();
-
-    let mime_type = attachment.content_type.as_deref().unwrap_or("audio/ogg");
-    let mime_type = mime_type.split(';').next().unwrap_or(mime_type).trim();
-
-    crate::stt::transcribe(&HTTP_CLIENT, stt_config, bytes, attachment.filename.clone(), mime_type).await
-}
-
-/// Maximum dimension (width or height) for resized images.
-/// Matches OpenClaw's DEFAULT_IMAGE_MAX_DIMENSION_PX.
-const IMAGE_MAX_DIMENSION_PX: u32 = 1200;
-
-/// JPEG quality for compressed output (OpenClaw uses progressive 85→35;
-/// we start at 75 which is a good balance of quality vs size).
-const IMAGE_JPEG_QUALITY: u8 = 75;
-
-/// Download a Discord image attachment, resize/compress it, then base64-encode
-/// as an ACP image content block.
-///
-/// Large images are resized so the longest side is at most 1200px and
-/// re-encoded as JPEG at quality 75. This keeps the base64 payload well
-/// under typical JSON-RPC transport limits (~200-400KB after encoding).
-async fn download_and_encode_image(attachment: &serenity::model::channel::Attachment) -> Option<ContentBlock> {
-    const MAX_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
-
-    let url = &attachment.url;
-    if url.is_empty() {
-        return None;
-    }
-
-    // Determine media type — prefer content-type header, fallback to extension
-    let media_type = attachment
-        .content_type
-        .as_deref()
-        .or_else(|| {
-            attachment
-                .filename
-                .rsplit('.')
-                .next()
-                .and_then(|ext| match ext.to_lowercase().as_str() {
-                    "png" => Some("image/png"),
-                    "jpg" | "jpeg" => Some("image/jpeg"),
-                    "gif" => Some("image/gif"),
-                    "webp" => Some("image/webp"),
-                    _ => None,
-                })
         });
-
-    let Some(mime) = media_type else {
-        debug!(filename = %attachment.filename, "skipping non-image attachment");
-        return None;
-    };
-    let mime = mime.split(';').next().unwrap_or(mime).trim();
-    if !mime.starts_with("image/") {
-        debug!(filename = %attachment.filename, mime = %mime, "skipping non-image attachment");
-        return None;
     }
 
-    if u64::from(attachment.size) > MAX_SIZE {
-        error!(filename = %attachment.filename, size = attachment.size, "image exceeds 10MB limit");
-        return None;
-    }
+    async fn ready(&self, ctx: Context, ready: Ready) {
+        info!(user = %ready.user.name, "discord bot connected");
 
-    let response = match HTTP_CLIENT.get(url).send().await {
-        Ok(resp) => resp,
-        Err(e) => { error!(url = %url, error = %e, "download failed"); return None; }
-    };
-    if !response.status().is_success() {
-        error!(url = %url, status = %response.status(), "HTTP error downloading image");
-        return None;
-    }
-    let bytes = match response.bytes().await {
-        Ok(b) => b,
-        Err(e) => { error!(url = %url, error = %e, "read failed"); return None; }
-    };
-
-    // Defense-in-depth: verify actual download size
-    if bytes.len() as u64 > MAX_SIZE {
-        error!(filename = %attachment.filename, size = bytes.len(), "downloaded image exceeds limit");
-        return None;
-    }
-
-    // Resize and compress
-    let (output_bytes, output_mime) = match resize_and_compress(&bytes) {
-        Ok(result) => result,
-        Err(e) => {
-            // Fallback: use original bytes but reject if too large for transport
-            if bytes.len() > 1024 * 1024 {
-                error!(filename = %attachment.filename, error = %e, size = bytes.len(), "resize failed and original too large, skipping");
-                return None;
-            }
-            debug!(filename = %attachment.filename, error = %e, "resize failed, using original");
-            (bytes.to_vec(), mime.to_string())
-        }
-    };
-
-    debug!(
-        filename = %attachment.filename,
-        original_size = bytes.len(),
-        compressed_size = output_bytes.len(),
-        "image processed"
-    );
-
-    let encoded = BASE64.encode(&output_bytes);
-    Some(ContentBlock::Image {
-        media_type: output_mime,
-        data: encoded,
-    })
-}
-
-/// Resize image so longest side ≤ IMAGE_MAX_DIMENSION_PX, then encode as JPEG.
-/// Returns (compressed_bytes, mime_type). GIFs are passed through unchanged
-/// to preserve animation.
-fn resize_and_compress(raw: &[u8]) -> Result<(Vec<u8>, String), image::ImageError> {
-    let reader = ImageReader::new(Cursor::new(raw))
-        .with_guessed_format()?;
-
-    let format = reader.format();
-
-    // Pass through GIFs unchanged to preserve animation
-    if format == Some(image::ImageFormat::Gif) {
-        return Ok((raw.to_vec(), "image/gif".to_string()));
-    }
-
-    let img = reader.decode()?;
-    let (w, h) = (img.width(), img.height());
-
-    // Resize preserving aspect ratio: scale so longest side = 1200px
-    let img = if w > IMAGE_MAX_DIMENSION_PX || h > IMAGE_MAX_DIMENSION_PX {
-        let max_side = std::cmp::max(w, h);
-        let ratio = f64::from(IMAGE_MAX_DIMENSION_PX) / f64::from(max_side);
-        let new_w = (f64::from(w) * ratio) as u32;
-        let new_h = (f64::from(h) * ratio) as u32;
-        img.resize(new_w, new_h, image::imageops::FilterType::Lanczos3)
-    } else {
-        img
-    };
-
-    // Encode as JPEG
-    let mut buf = Cursor::new(Vec::new());
-    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, IMAGE_JPEG_QUALITY);
-    img.write_with_encoder(encoder)?;
-
-    Ok((buf.into_inner(), "image/jpeg".to_string()))
-}
-
-async fn edit(ctx: &Context, ch: ChannelId, msg_id: MessageId, content: &str) -> serenity::Result<Message> {
-    ch.edit_message(&ctx.http, msg_id, serenity::builder::EditMessage::new().content(content)).await
-}
-
-async fn stream_prompt(
-    pool: &SessionPool,
-    thread_key: &str,
-    content_blocks: Vec<ContentBlock>,
-    ctx: &Context,
-    channel: ChannelId,
-    msg_id: MessageId,
-    reactions: Arc<StatusReactionController>,
-) -> anyhow::Result<()> {
-    let reactions = reactions.clone();
-
-    pool.with_connection(thread_key, |conn| {
-        let content_blocks = content_blocks.clone();
-        let ctx = ctx.clone();
-        let reactions = reactions.clone();
-        Box::pin(async move {
-            let reset = conn.session_reset;
-            conn.session_reset = false;
-
-            let (mut rx, _): (_, _) = conn.session_prompt(content_blocks).await?;
-            reactions.set_thinking().await;
-
-            let initial = if reset {
-                "⚠️ _Session expired, starting fresh..._\n\n...".to_string()
+        // Register /model slash command to all guilds the bot is in
+        for guild in &ready.guilds {
+            let guild_id = guild.id;
+            if let Err(e) = guild_id
+                .set_commands(
+                    &ctx.http,
+                    vec![
+                        CreateCommand::new("models")
+                            .description("Select the AI model for this session"),
+                        CreateCommand::new("agents")
+                            .description("Select the agent mode for this session"),
+                        CreateCommand::new("cancel")
+                            .description("Cancel the current operation"),
+                    ],
+                )
+                .await
+            {
+                tracing::warn!(%guild_id, error = %e, "failed to register slash commands");
             } else {
-                "...".to_string()
-            };
-            let (buf_tx, buf_rx) = watch::channel(initial);
-
-            let mut text_buf = String::new();
-            // Tool calls indexed by toolCallId. Vec preserves first-seen
-            // order. We store id + title + state separately so a ToolDone
-            // event that arrives without a refreshed title (claude-agent-acp's
-            // update events don't always re-send the title field) can still
-            // reuse the title we already learned from a prior
-            // tool_call_update — only the icon flips 🔧 → ✅ / ❌. Rendering
-            // happens on the fly in compose_display().
-            let mut tool_lines: Vec<ToolEntry> = Vec::new();
-            let current_msg_id = msg_id;
-
-            if reset {
-                text_buf.push_str("⚠️ _Session expired, starting fresh..._\n\n");
+                info!(%guild_id, "registered slash commands");
             }
-
-            // Spawn edit-streaming task — only edits the single message, never sends new ones.
-            // Long content is truncated during streaming; final multi-message split happens after.
-            let edit_handle = {
-                let ctx = ctx.clone();
-                let mut buf_rx = buf_rx.clone();
-                tokio::spawn(async move {
-                    let mut last_content = String::new();
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                        if buf_rx.has_changed().unwrap_or(false) {
-                            let content = buf_rx.borrow_and_update().clone();
-                            if content != last_content {
-                                let display = if content.chars().count() > 1900 {
-                                    let truncated = format::truncate_chars(&content, 1900);
-                                    format!("{truncated}…")
-                                } else {
-                                    content.clone()
-                                };
-                                let _ = edit(&ctx, channel, msg_id, &display).await;
-                                last_content = content;
-                            }
-                        }
-                        if buf_rx.has_changed().is_err() {
-                            break;
-                        }
-                    }
-                })
-            };
-
-            // Process ACP notifications
-            let mut got_first_text = false;
-            let mut response_error: Option<String> = None;
-            while let Some(notification) = rx.recv().await {
-                if notification.id.is_some() {
-                    // Capture error from ACP response to display in Discord
-                    if let Some(ref err) = notification.error {
-                        response_error = Some(format_coded_error(err.code, &err.message));
-                    }
-                    break;
-                }
-
-                if let Some(event) = classify_notification(&notification) {
-                    match event {
-                        AcpEvent::Text(t) => {
-                            if !got_first_text {
-                                got_first_text = true;
-                                // Reaction: back to thinking after tools
-                            }
-                            text_buf.push_str(&format::strip_ansi(&t));
-                            let _ = buf_tx.send(compose_display(&tool_lines, &text_buf));
-                        }
-                        AcpEvent::Thinking => {
-                            reactions.set_thinking().await;
-                        }
-                        AcpEvent::ToolStart { id, title } if !title.is_empty() => {
-                            reactions.set_tool(&title).await;
-                            let title = sanitize_title(&title);
-                            // Dedupe by toolCallId: replace if we've already
-                            // seen this id, otherwise append a new entry.
-                            // claude-agent-acp emits a placeholder title
-                            // ("Terminal", "Edit", etc.) on the first event
-                            // and refines it via tool_call_update; without
-                            // dedup the placeholder and refined version
-                            // appear as two separate orphaned lines.
-                            if let Some(slot) = tool_lines.iter_mut().find(|e| e.id == id) {
-                                slot.title = title;
-                                slot.state = ToolState::Running;
-                            } else {
-                                tool_lines.push(ToolEntry {
-                                    id,
-                                    title,
-                                    state: ToolState::Running,
-                                });
-                            }
-                            let _ = buf_tx.send(compose_display(&tool_lines, &text_buf));
-                        }
-                        AcpEvent::ToolDone { id, title, status } => {
-                            reactions.set_thinking().await;
-                            let new_state = if status == "completed" {
-                                ToolState::Completed
-                            } else {
-                                ToolState::Failed
-                            };
-                            // Find by id (the title is unreliable — substring
-                            // match against the placeholder "Terminal" would
-                            // never find the refined entry). Preserve the
-                            // existing title if the Done event omits it.
-                            if let Some(slot) = tool_lines.iter_mut().find(|e| e.id == id) {
-                                if !title.is_empty() {
-                                    slot.title = sanitize_title(&title);
-                                }
-                                slot.state = new_state;
-                            } else if !title.is_empty() {
-                                // Done arrived without a prior Start (rare
-                                // race) — record it so we still show
-                                // something.
-                                tool_lines.push(ToolEntry {
-                                    id,
-                                    title: sanitize_title(&title),
-                                    state: new_state,
-                                });
-                            }
-                            let _ = buf_tx.send(compose_display(&tool_lines, &text_buf));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            conn.prompt_done().await;
-            drop(buf_tx);
-            let _ = edit_handle.await;
-
-            // Final edit
-            let final_content = compose_display(&tool_lines, &text_buf);
-            // If ACP returned both an error and partial text, show both.
-            // This can happen when the agent started producing content before hitting an error
-            // (e.g. context length limit, rate limit mid-stream). Showing both gives users
-            // full context rather than hiding the partial response.
-            let final_content = if final_content.is_empty() {
-                if let Some(err) = response_error {
-                    format!("⚠️ {}", err)
-                } else {
-                    "_(no response)_".to_string()
-                }
-            } else if let Some(err) = response_error {
-                format!("⚠️ {}\n\n{}", err, final_content)
-            } else {
-                final_content
-            };
-
-            let chunks = format::split_message(&final_content, 2000);
-            for (i, chunk) in chunks.iter().enumerate() {
-                if i == 0 {
-                    let _ = edit(&ctx, channel, current_msg_id, chunk).await;
-                } else {
-                    let _ = channel.say(&ctx.http, chunk).await;
-                }
-            }
-
-            Ok(())
-        })
-    })
-    .await
-}
-
-/// Flatten a tool-call title into a single line that's safe to render
-/// inside Discord inline-code spans. Discord renders single-backtick
-/// code on a single line only, so multi-line shell commands (heredocs,
-/// `&&`-chained commands split across lines) appear truncated; we
-/// collapse newlines to ` ; ` and rewrite embedded backticks so they
-/// don't break the wrapping span.
-fn sanitize_title(title: &str) -> String {
-    title.replace('\r', "").replace('\n', " ; ").replace('`', "'")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolState {
-    Running,
-    Completed,
-    Failed,
-}
-
-#[derive(Debug, Clone)]
-struct ToolEntry {
-    id: String,
-    title: String,
-    state: ToolState,
-}
-
-impl ToolEntry {
-    fn render(&self) -> String {
-        let icon = match self.state {
-            ToolState::Running => "🔧",
-            ToolState::Completed => "✅",
-            ToolState::Failed => "❌",
-        };
-        let suffix = if self.state == ToolState::Running { "..." } else { "" };
-        format!("{icon} `{}`{}", self.title, suffix)
-    }
-}
-
-fn compose_display(tool_lines: &[ToolEntry], text: &str) -> String {
-    let mut out = String::new();
-    if !tool_lines.is_empty() {
-        for entry in tool_lines {
-            out.push_str(&entry.render());
-            out.push('\n');
         }
-        out.push('\n');
     }
-    out.push_str(text.trim_end());
-    out
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        match interaction {
+            Interaction::Command(cmd) if cmd.data.name == "models" => {
+                self.handle_config_command(&ctx, &cmd, "model", "model").await;
+            }
+            Interaction::Command(cmd) if cmd.data.name == "agents" => {
+                self.handle_config_command(&ctx, &cmd, "agent", "agent").await;
+            }
+            Interaction::Command(cmd) if cmd.data.name == "cancel" => {
+                self.handle_cancel_command(&ctx, &cmd).await;
+            }
+            Interaction::Component(comp) if comp.data.custom_id.starts_with("acp_config_") => {
+                self.handle_config_select(&ctx, &comp).await;
+            }
+            _ => {}
+        }
+    }
 }
 
-static MENTION_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"<@[!&]?\d+>").unwrap()
-});
 
-fn strip_mention(content: &str) -> String {
-    MENTION_RE.replace_all(content, "").trim().to_string()
-}
+// --- Slash command & interaction handlers ---
 
-fn trim_leading_invisibles(s: &str) -> &str {
-    s.trim_start_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\u{200B}' // zero-width space
-                | '\u{200C}' // zero-width non-joiner
-                | '\u{200D}' // zero-width joiner
-                | '\u{FEFF}' // BOM / zero-width no-break space
+impl Handler {
+    /// Build a Discord select menu from ACP configOptions with the given category.
+    fn build_config_select(options: &[ConfigOption], category: &str) -> Option<CreateSelectMenu> {
+        let opt = options.iter().find(|o| o.category.as_deref() == Some(category))?;
+        let menu_options: Vec<CreateSelectMenuOption> = opt
+            .options
+            .iter()
+            .map(|o| {
+                let mut item = CreateSelectMenuOption::new(&o.name, &o.value);
+                if let Some(desc) = &o.description {
+                    item = item.description(desc);
+                }
+                if o.value == opt.current_value {
+                    item = item.default_selection(true);
+                }
+                item
+            })
+            .collect();
+
+        if menu_options.is_empty() {
+            return None;
+        }
+
+        Some(
+            CreateSelectMenu::new(
+                format!("acp_config_{}", opt.id),
+                CreateSelectMenuKind::String { options: menu_options },
             )
-    })
-}
-
-/// Parse `!sh …` / `!SH …` with flexible whitespace after the prefix (Discord clients may vary).
-fn parse_sh_bypass_command(text: &str) -> Option<&str> {
-    let t = trim_leading_invisibles(text);
-    let lower = t.to_ascii_lowercase();
-    const PREFIX: &str = "!sh";
-    if !lower.starts_with(PREFIX) {
-        return None;
-    }
-    let cmd = t[PREFIX.len()..].trim_start();
-    if cmd.is_empty() {
-        None
-    } else {
-        Some(cmd)
-    }
-}
-
-fn resolve_host_shell_bypass<'a>(prompt_raw: &'a str, prompt: &'a str) -> Option<(&'a str, &'static str)> {
-    if let Some(cmd) = parse_sh_bypass_command(prompt_raw).or_else(|| parse_sh_bypass_command(prompt)) {
-        return Some((cmd, "!sh"));
-    }
-    if let Some(cmd) = parse_implicit_shell_command(prompt_raw).or_else(|| parse_implicit_shell_command(prompt)) {
-        return Some((cmd, "implicit"));
-    }
-    None
-}
-
-/// Natural-language requests like `請執行 launchctl list | head` (first line only).
-fn parse_implicit_shell_command(text: &str) -> Option<&str> {
-    let line = trim_leading_invisibles(text.lines().next()?);
-    if line.is_empty() {
-        return None;
+            .placeholder(format!("Current: {}", opt.options.iter()
+                .find(|o| o.value == opt.current_value)
+                .map(|o| o.name.as_str())
+                .unwrap_or(&opt.current_value)))
+        )
     }
 
-    const ZH_PREFIXES: &[&str] = &[
-        "請幫我執行",
-        "幫我執行",
-        "替我執行",
-        "請執行",
-        "幫我跑一下",
-        "幫我跑",
-        "請跑",
-        "跑一下",
-        "執行",
-    ];
+    async fn handle_config_command(
+        &self,
+        ctx: &Context,
+        cmd: &serenity::model::application::CommandInteraction,
+        category: &str,
+        label: &str,
+    ) {
+        let thread_key = format!("discord:{}", cmd.channel_id.get());
+        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let select = Self::build_config_select(&config_options, category);
 
-    let mut stripped: Option<&str> = None;
-    for &p in ZH_PREFIXES {
-        if let Some(s) = line.strip_prefix(p) {
-            stripped = Some(s.trim_start());
-            break;
-        }
-    }
-
-    let rest = if let Some(s) = stripped {
-        s
-    } else {
-        strip_prefix_ci(line, "execute ")
-            .or_else(|| strip_prefix_ci(line, "exec "))
-            .or_else(|| strip_prefix_ci(line, "run "))?
-    };
-
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return None;
-    }
-
-    let first = first_shell_token(rest)?;
-    if looks_like_shell_command(first) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let n = prefix.len();
-    let head = s.get(..n)?;
-    if head.eq_ignore_ascii_case(prefix) {
-        Some(s.get(n..)?.trim_start())
-    } else {
-        None
-    }
-}
-
-/// First token that is not a leading `VAR=value` assignment.
-fn first_shell_token(line: &str) -> Option<&str> {
-    for tok in line.split_whitespace() {
-        if assignment_prefix_token(tok) {
-            continue;
-        }
-        return Some(tok);
-    }
-    None
-}
-
-fn assignment_prefix_token(tok: &str) -> bool {
-    let (key, has_eq_val) = match tok.split_once('=') {
-        Some((k, _)) => (k, true),
-        None => (tok, false),
-    };
-    if !has_eq_val {
-        return false;
-    }
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn looks_like_shell_command(cmd: &str) -> bool {
-    if cmd.starts_with('/') || cmd.starts_with("./") || cmd.starts_with("../") {
-        return true;
-    }
-    const KNOWN: &[&str] = &[
-        "launchctl",
-        "ps",
-        "ls",
-        "lsof",
-        "top",
-        "htop",
-        "df",
-        "du",
-        "mount",
-        "sysctl",
-        "defaults",
-        "diskutil",
-        "networksetup",
-        "scutil",
-        "log",
-        "tail",
-        "head",
-        "cat",
-        "grep",
-        "find",
-        "kill",
-        "killall",
-        "open",
-        "osascript",
-        "pgrep",
-        "pkill",
-        "pwd",
-        "whoami",
-        "id",
-        "env",
-        "printenv",
-        "system_profiler",
-        "sw_vers",
-        "uname",
-        "uptime",
-        "which",
-        "wc",
-        "sort",
-        "uniq",
-        "awk",
-        "sed",
-        "cut",
-        "xargs",
-        "brew",
-        "cargo",
-        "git",
-        "echo",
-        "printf",
-        "mkdir",
-        "rmdir",
-        "mv",
-        "cp",
-        "rm",
-        "chmod",
-        "chown",
-        "touch",
-        "curl",
-        "wget",
-        "ping",
-        "dig",
-        "nslookup",
-        "traceroute",
-        "netstat",
-        "ifconfig",
-        "ssh",
-        "scp",
-        "rsync",
-        "tar",
-        "gzip",
-        "gunzip",
-        "zip",
-        "unzip",
-        "jq",
-        "python",
-        "python3",
-        "node",
-        "npm",
-        "pnpm",
-        "yarn",
-        "ruby",
-        "perl",
-        "bash",
-        "sh",
-        "zsh",
-        "fish",
-        "sqlite3",
-        "sudo",
-        "doas",
-    ];
-    KNOWN.iter().any(|&k| cmd == k)
-}
-
-fn expand_special_aliases(prompt: &str) -> String {
-    let trimmed = prompt.trim();
-    if let Some(rest) = trimmed.strip_prefix("/playground") {
-        let user_request = rest.trim();
-        let req = if user_request.is_empty() {
-            "(no extra details provided)"
-        } else {
-            user_request
+        let response = match select {
+            Some(menu) => CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(format!("🔧 Select a {label}:"))
+                    .components(vec![CreateActionRow::SelectMenu(menu)])
+                    .ephemeral(true),
+            ),
+            None => CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(format!("⚠️ No {label} options available. Start a conversation first by @mentioning the bot."))
+                    .ephemeral(true),
+            ),
         };
-        return format!(
-            "Use the official Claude Playground skill semantics for this task. Read and follow: /Users/weiming/.claude/plugins/cache/claude-plugins-official/playground/unknown/skills/playground/SKILL.md . Templates are in: /Users/weiming/.claude/plugins/cache/claude-plugins-official/playground/unknown/skills/playground/templates/ . Produce a self-contained single HTML playground (interactive controls + live preview + generated prompt output with copy button) and explain how to use it. User request: {}",
-            req
+
+        if let Err(e) = cmd.create_response(&ctx.http, response).await {
+            tracing::error!(error = %e, category, "failed to respond to slash command");
+        }
+    }
+
+    async fn handle_cancel_command(
+        &self,
+        ctx: &Context,
+        cmd: &serenity::model::application::CommandInteraction,
+    ) {
+        let thread_key = format!("discord:{}", cmd.channel_id.get());
+        let result = self.router.pool().cancel_session(&thread_key).await;
+
+        let msg = match result {
+            Ok(()) => "🛑 Cancel signal sent.".to_string(),
+            Err(e) => format!("⚠️ {e}"),
+        };
+
+        let response = CreateInteractionResponse::Message(
+            CreateInteractionResponseMessage::new().content(msg).ephemeral(true),
         );
+        if let Err(e) = cmd.create_response(&ctx.http, response).await {
+            tracing::error!(error = %e, "failed to respond to /cancel command");
+        }
     }
-    prompt.to_string()
+
+    async fn handle_config_select(
+        &self,
+        ctx: &Context,
+        comp: &serenity::model::application::ComponentInteraction,
+    ) {
+        let config_id = comp
+            .data
+            .custom_id
+            .strip_prefix("acp_config_")
+            .unwrap_or("")
+            .to_string();
+
+        if config_id.is_empty() {
+            return;
+        }
+
+        let selected_value = match &comp.data.kind {
+            ComponentInteractionDataKind::StringSelect { values } => {
+                match values.first() {
+                    Some(v) => v.clone(),
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+
+        let thread_key = format!("discord:{}", comp.channel_id.get());
+
+        let result = self
+            .router
+            .pool()
+            .set_config_option(&thread_key, &config_id, &selected_value)
+            .await;
+
+        let response_msg = match result {
+            Ok(updated_options) => {
+                let display_name = updated_options
+                    .iter()
+                    .find(|o| o.id == config_id)
+                    .and_then(|o| o.options.iter().find(|v| v.value == selected_value))
+                    .map(|v| v.name.as_str())
+                    .unwrap_or(&selected_value);
+                format!("✅ Switched to **{}**", display_name)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to set config option");
+                format!("❌ Failed to switch: {}", e)
+            }
+        };
+
+        let response = CreateInteractionResponse::UpdateMessage(
+            CreateInteractionResponseMessage::new().content(response_msg).components(vec![]),
+        );
+
+        if let Err(e) = comp.create_response(&ctx.http, response).await {
+            tracing::error!(error = %e, "failed to respond to config select");
+        }
+    }
 }
 
-fn shorten_thread_name(prompt: &str) -> String {
-    // Shorten GitHub URLs: https://github.com/owner/repo/issues/123 → owner/repo#123
-    let re = regex::Regex::new(r"https?://github\.com/([^/]+/[^/]+)/(issues|pull)/(\d+)").unwrap();
-    let shortened = re.replace_all(prompt, "$1#$3");
-    let name: String = shortened.chars().take(40).collect();
-    if name.len() < shortened.len() {
-        format!("{name}...")
-    } else {
-        name
+// --- Discord-specific helpers ---
+
+fn discord_msg_ref(msg: &Message) -> MessageRef {
+    MessageRef {
+        channel: ChannelRef {
+            platform: "discord".into(),
+            channel_id: msg.channel_id.get().to_string(),
+            thread_id: None,
+            parent_id: None,
+        },
+        message_id: msg.id.to_string(),
     }
 }
 
-async fn get_or_create_thread(ctx: &Context, msg: &Message, prompt: &str) -> anyhow::Result<u64> {
+async fn get_or_create_thread(
+    ctx: &Context,
+    adapter: &Arc<dyn ChatAdapter>,
+    msg: &Message,
+    prompt: &str,
+) -> anyhow::Result<ChannelRef> {
     let channel = msg.channel_id.to_channel(&ctx.http).await?;
     if let serenity::model::channel::Channel::Guild(ref gc) = channel {
         if gc.thread_metadata.is_some() {
-            return Ok(msg.channel_id.get());
+            return Ok(ChannelRef {
+                platform: "discord".into(),
+                channel_id: msg.channel_id.get().to_string(),
+                thread_id: None,
+                parent_id: None,
+            });
         }
     }
 
-    let thread_name = shorten_thread_name(prompt);
-
-    let thread = msg
-        .channel_id
-        .create_thread_from_message(
-            &ctx.http,
-            msg.id,
-            serenity::builder::CreateThread::new(thread_name)
-                .auto_archive_duration(serenity::model::channel::AutoArchiveDuration::OneDay),
-        )
-        .await?;
-
-    Ok(thread.id.get())
+    let thread_name = format::shorten_thread_name(prompt);
+    let parent = ChannelRef {
+        platform: "discord".into(),
+        channel_id: msg.channel_id.get().to_string(),
+        thread_id: None,
+        parent_id: None,
+    };
+    let trigger_ref = discord_msg_ref(msg);
+    adapter.create_thread(&parent, &trigger_ref, &thread_name).await
 }
 
-/// Max file size for attachment downloads (25 MB).
-const MAX_ATTACHMENT_SIZE: u64 = 25 * 1024 * 1024;
-/// Max number of attachments to download per message.
-const MAX_ATTACHMENTS: usize = 5;
+// --- Bot turn tracking ---
 
-/// Download Discord message attachments to a local temp directory.
-///
-/// Returns a list of human-readable lines describing each downloaded file,
-/// e.g. `- /tmp/openab_attachments/123456/paper.pdf (application/pdf, 2.3 MB)`.
-/// On download failure the original Discord CDN URL is included as a fallback.
-async fn download_attachments(attachments: &[Attachment], thread_id: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let download_dir = format!("/tmp/openab_attachments/{}", thread_id);
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TurnResult {
+    /// Counter below limits — continue normally.
+    Ok,
+    /// Counter == soft_limit — warn once, then stop.
+    SoftLimit(u32),
+    /// Counter > soft_limit — silently stop (already warned).
+    Throttled,
+    /// Counter == HARD_BOT_TURN_LIMIT — warn once, then stop.
+    HardLimit,
+    /// Counter > HARD_BOT_TURN_LIMIT — silently stop (already warned).
+    Stopped,
+}
 
-    for (i, att) in attachments.iter().enumerate() {
-        if i >= MAX_ATTACHMENTS {
-            lines.push(format!("- (skipped {} more attachments, limit is {})", attachments.len() - i, MAX_ATTACHMENTS));
-            break;
-        }
-        if u64::from(att.size) > MAX_ATTACHMENT_SIZE {
-            warn!(filename = %att.filename, size = att.size, "attachment too large, skipping");
-            lines.push(format!("- {} (SKIPPED: {:.1} MB exceeds 25 MB limit)", att.filename, att.size as f64 / 1_048_576.0));
-            continue;
-        }
+pub(crate) struct BotTurnTracker {
+    soft_limit: u32,
+    counts: HashMap<String, (u32, u32)>,
+}
 
-        // Sanitize filename: keep only alphanumeric, dots, hyphens, underscores
-        let safe_name: String = att.filename.chars()
-            .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-            .collect();
+impl BotTurnTracker {
+    pub fn new(soft_limit: u32) -> Self {
+        Self { soft_limit, counts: HashMap::new() }
+    }
 
-        let file_path = format!("{}/{}", download_dir, safe_name);
-
-        match download_file(&att.url, &download_dir, &file_path).await {
-            Ok(()) => {
-                let content_type = att.content_type.as_deref().unwrap_or("unknown");
-                let size_mb = att.size as f64 / 1_048_576.0;
-                info!(filename = %safe_name, content_type, size_mb, "attachment downloaded");
-                lines.push(format!("- {} ({}, {:.1} MB)", file_path, content_type, size_mb));
-            }
-            Err(e) => {
-                warn!(filename = %att.filename, error = %e, "attachment download failed, using URL fallback");
-                let content_type = att.content_type.as_deref().unwrap_or("unknown");
-                let size_mb = att.size as f64 / 1_048_576.0;
-                lines.push(format!("- URL: {} ({}, {:.1} MB) [download failed: {}]", att.url, content_type, size_mb, e));
-            }
+    pub fn on_bot_message(&mut self, thread_id: &str) -> TurnResult {
+        let (soft, hard) = self.counts.entry(thread_id.to_string()).or_insert((0, 0));
+        *soft += 1;
+        *hard += 1;
+        if *hard > HARD_BOT_TURN_LIMIT {
+            TurnResult::Stopped
+        } else if *hard == HARD_BOT_TURN_LIMIT {
+            TurnResult::HardLimit
+        } else if *soft > self.soft_limit {
+            TurnResult::Throttled
+        } else if *soft == self.soft_limit {
+            TurnResult::SoftLimit(*soft)
+        } else {
+            TurnResult::Ok
         }
     }
 
-    lines
+    pub fn on_human_message(&mut self, thread_id: &str) {
+        if let Some((soft, hard)) = self.counts.get_mut(thread_id) {
+            *soft = 0;
+            *hard = 0;
+        }
+    }
 }
 
-/// Download a single file from a URL to a local path.
-async fn download_file(url: &str, dir: &str, path: &str) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let bytes = reqwest::get(url).await?.bytes().await?;
-    std::fs::write(path, &bytes)?;
-    Ok(())
+static ROLE_MENTION_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"<@&\d+>").unwrap()
+});
+
+/// Build an optional preamble block combining `<shared_memory>` (if
+/// `memory_paths` is non-empty) and `<discord_capabilities>` (if
+/// `inject_capabilities` is true). Returns `None` when both opt-outs are in
+/// effect so we don't insert an empty block.
+fn build_preamble(memory_paths: &[String], inject_capabilities: bool) -> Option<String> {
+    let have_memory = !memory_paths.is_empty();
+    if !have_memory && !inject_capabilities {
+        return None;
+    }
+    let mut s = String::new();
+    if have_memory {
+        s.push_str("<shared_memory>
+");
+        for p in memory_paths {
+            s.push_str(&format!("- {p}
+"));
+        }
+        s.push_str(
+            "When asked to remember or update context, write to these paths              (append for daily notes, curate for long-term memory).
+             </shared_memory>
+
+",
+        );
+    }
+    if inject_capabilities {
+        s.push_str(
+            "<discord_capabilities>
+             To send images or files back to the chat, include `![alt](/path/to/file)`              markdown in your reply. OpenAB auto-detects the marker, uploads the file              as a native Discord attachment, and strips the marker from the visible text.              Allowed paths: /tmp/, /var/folders/. Max size 25 MB. Do NOT use curl or the              Discord API directly — the markdown syntax is the only supported pathway.
+             </discord_capabilities>",
+        );
+    }
+    Some(s.trim_end().to_string())
+}
+
+fn resolve_mentions(content: &str, bot_id: UserId) -> String {
+    // 1. Strip the bot's own trigger mention
+    let out = content
+        .replace(&format!("<@{}>", bot_id), "")
+        .replace(&format!("<@!{}>", bot_id), "");
+    // 2. Other user mentions: keep <@UID> as-is so the LLM can mention back
+    // 3. Fallback: replace role mentions only (user mentions are preserved)
+    let out = ROLE_MENTION_RE.replace_all(&out, "@(role)").to_string();
+    out.trim().to_string()
+}
+
+/// Pure decision function: should this message be processed or ignored?
+/// Returns `true` if the message should be processed (bot responds).
+/// Extracted from the EventHandler::message gating logic for testability.
+#[cfg(test)]
+fn should_process_user_message(
+    mode: AllowUsers,
+    is_mentioned: bool,
+    in_thread: bool,
+    involved: bool,
+    other_bot_present: bool,
+) -> bool {
+    if is_mentioned {
+        return true;
+    }
+    match mode {
+        AllowUsers::Mentions => false,
+        AllowUsers::Involved => in_thread && involved,
+        AllowUsers::MultibotMentions => {
+            if !in_thread || !involved {
+                return false;
+            }
+            !other_bot_present
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_png(width: u32, height: u32) -> Vec<u8> {
-        let img = image::RgbImage::new(width, height);
-        let mut buf = Cursor::new(Vec::new());
-        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
-        buf.into_inner()
+    // --- Bot turn tracker tests ---
+
+    /// Basic increment: bot messages below the soft limit return Ok.
+    #[test]
+    fn bot_turns_increment() {
+        let mut t = BotTurnTracker::new(5);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
     }
 
+    /// Soft limit: after N consecutive bot turns, returns SoftLimit.
     #[test]
-    fn large_image_resized_to_max_dimension() {
-        let png = make_png(3000, 2000);
-        let (compressed, mime) = resize_and_compress(&png).unwrap();
-
-        assert_eq!(mime, "image/jpeg");
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert!(result.width() <= IMAGE_MAX_DIMENSION_PX);
-        assert!(result.height() <= IMAGE_MAX_DIMENSION_PX);
+    fn soft_limit_triggers() {
+        let mut t = BotTurnTracker::new(3);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::SoftLimit(3));
     }
 
+    /// Human message resets both soft and hard counters, allowing bots to continue.
     #[test]
-    fn small_image_keeps_original_dimensions() {
-        let png = make_png(800, 600);
-        let (compressed, mime) = resize_and_compress(&png).unwrap();
-
-        assert_eq!(mime, "image/jpeg");
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert_eq!(result.width(), 800);
-        assert_eq!(result.height(), 600);
+    fn human_resets_both_counters() {
+        let mut t = BotTurnTracker::new(3);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        t.on_human_message("t1");
+        // Both reset — can do 2 more before soft limit
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::SoftLimit(3));
     }
 
+    /// Hard limit: absolute cap on bot turns, triggers after HARD_BOT_TURN_LIMIT.
     #[test]
-    fn landscape_image_respects_aspect_ratio() {
-        let png = make_png(4000, 2000);
-        let (compressed, _) = resize_and_compress(&png).unwrap();
-
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert_eq!(result.width(), 1200);
-        assert_eq!(result.height(), 600);
+    fn hard_limit_triggers() {
+        let mut t = BotTurnTracker::new(HARD_BOT_TURN_LIMIT + 1);
+        for _ in 0..HARD_BOT_TURN_LIMIT - 1 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        }
+        assert_eq!(t.on_bot_message("t1"), TurnResult::HardLimit);
     }
 
+    /// Hard limit resets on human message, allowing bots to continue.
     #[test]
-    fn portrait_image_respects_aspect_ratio() {
-        let png = make_png(2000, 4000);
-        let (compressed, _) = resize_and_compress(&png).unwrap();
-
-        let result = image::load_from_memory(&compressed).unwrap();
-        assert_eq!(result.width(), 600);
-        assert_eq!(result.height(), 1200);
+    fn hard_limit_resets_on_human() {
+        let mut t = BotTurnTracker::new(HARD_BOT_TURN_LIMIT + 1);
+        for _ in 0..HARD_BOT_TURN_LIMIT - 1 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        }
+        t.on_human_message("t1");
+        // Hard counter reset — can go again
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
     }
 
+    /// When soft and hard limits are equal, hard limit takes precedence.
     #[test]
-    fn compressed_output_is_smaller_than_original() {
-        let png = make_png(3000, 2000);
-        let (compressed, _) = resize_and_compress(&png).unwrap();
-
-        assert!(compressed.len() < png.len(), "compressed {} should be < original {}", compressed.len(), png.len());
+    fn hard_before_soft_when_equal() {
+        let mut t = BotTurnTracker::new(HARD_BOT_TURN_LIMIT);
+        for _ in 0..HARD_BOT_TURN_LIMIT - 1 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        }
+        // soft == hard == HARD_BOT_TURN_LIMIT → hard wins
+        assert_eq!(t.on_bot_message("t1"), TurnResult::HardLimit);
     }
 
+    /// Turn counters are per-thread — one thread hitting the limit doesn't affect others.
     #[test]
-    fn gif_passes_through_unchanged() {
-        // Minimal valid GIF89a (1x1 pixel)
-        let gif: Vec<u8> = vec![
-            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
-            0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // logical screen descriptor
-            0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // image descriptor
-            0x02, 0x02, 0x44, 0x01, 0x00, // image data
-            0x3B, // trailer
-        ];
-        let (output, mime) = resize_and_compress(&gif).unwrap();
-
-        assert_eq!(mime, "image/gif");
-        assert_eq!(output, gif);
+    fn threads_are_independent() {
+        let mut t = BotTurnTracker::new(3);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        assert_eq!(t.on_bot_message("t1"), TurnResult::SoftLimit(3));
+        // t2 is unaffected
+        assert_eq!(t.on_bot_message("t2"), TurnResult::Ok);
     }
 
+    /// Human message on an unknown thread is a no-op (should not panic).
     #[test]
-    fn invalid_data_returns_error() {
-        let garbage = vec![0x00, 0x01, 0x02, 0x03];
-        assert!(resize_and_compress(&garbage).is_err());
+    fn human_on_unknown_thread_is_noop() {
+        let mut t = BotTurnTracker::new(5);
+        t.on_human_message("unknown"); // should not panic
+    }
+
+    /// Two-bot ping-pong: both bots' messages count toward the same per-thread
+    /// limit. With soft_limit=20, the limit triggers after 20 total bot messages
+    /// (~10 per bot). This simulates what each bot's process sees when the
+    /// tracker runs before self-check — own messages are counted too. (#483)
+    #[test]
+    fn two_bot_pingpong_hits_soft_limit() {
+        let mut t = BotTurnTracker::new(20);
+        // Simulate 20 bot messages (alternating bot A and bot B,
+        // but the tracker doesn't distinguish — it just counts)
+        for i in 1..20 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok, "turn {i}");
+        }
+        assert_eq!(t.on_bot_message("t1"), TurnResult::SoftLimit(20));
+    }
+
+    /// Human message in the middle of a ping-pong resets the counter,
+    /// allowing bots to continue.
+    #[test]
+    fn two_bot_pingpong_human_resets() {
+        let mut t = BotTurnTracker::new(20);
+        for _ in 0..15 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        }
+        t.on_human_message("t1"); // human intervenes at 15
+        for _ in 0..15 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok); // can do 15 more
+        }
+        // now at 15 again, 5 more to hit limit
+        for _ in 0..4 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        }
+        assert_eq!(t.on_bot_message("t1"), TurnResult::SoftLimit(20));
+    }
+
+    // --- resolve_mentions tests ---
+
+    /// Bot's own <@UID> mention is stripped from the prompt.
+    #[test]
+    fn resolve_mentions_strips_bot_mention() {
+        let bot_id = UserId::new(111);
+        let result = resolve_mentions("hello <@111> world", bot_id);
+        assert_eq!(result, "hello  world");
+    }
+
+    /// Bot's own legacy <@!UID> mention is also stripped.
+    #[test]
+    fn resolve_mentions_strips_bot_mention_legacy() {
+        let bot_id = UserId::new(111);
+        let result = resolve_mentions("hello <@!111> world", bot_id);
+        assert_eq!(result, "hello  world");
+    }
+
+    /// Other users' <@UID> mentions are preserved so the LLM can mention them back.
+    #[test]
+    fn resolve_mentions_preserves_other_user_mentions() {
+        let bot_id = UserId::new(111);
+        let result = resolve_mentions("<@111> say hi to <@222>", bot_id);
+        assert_eq!(result, "say hi to <@222>");
+    }
+
+    /// Role mentions <@&UID> are replaced with @(role) placeholder.
+    #[test]
+    fn resolve_mentions_replaces_role_mentions() {
+        let bot_id = UserId::new(111);
+        let result = resolve_mentions("hello <@&999>", bot_id);
+        assert_eq!(result, "hello @(role)");
+    }
+
+    /// Message containing only the bot mention results in empty string.
+    #[test]
+    fn resolve_mentions_empty_after_strip() {
+        let bot_id = UserId::new(111);
+        let result = resolve_mentions("<@111>", bot_id);
+        assert_eq!(result, "");
+    }
+
+    // --- should_process_user_message tests (GIVEN/WHEN/THEN) ---
+    // Tests the multibot-mentions gating logic extracted from EventHandler::message.
+    // The bug in #481 was that other bots' messages were filtered by bot gating
+    // before multibot detection could run, so the bot never learned the thread
+    // was multi-bot and responded without @mention.
+
+    /// GIVEN: multibot-mentions mode, single-bot thread, bot is involved
+    /// WHEN:  human sends message without @mention
+    /// THEN:  bot responds (natural conversation)
+    #[test]
+    fn multibot_mentions_single_bot_thread_no_mention() {
+        assert!(should_process_user_message(
+            AllowUsers::MultibotMentions,
+            false,          // is_mentioned
+            true,           // in_thread
+            true,           // involved
+            false,          // other_bot_present
+        ));
+    }
+
+    /// GIVEN: multibot-mentions mode, multi-bot thread (other bot has posted)
+    /// WHEN:  human sends message without @mention
+    /// THEN:  bot does NOT respond (requires @mention in multi-bot thread)
+    /// This is the exact scenario from bug #481.
+    #[test]
+    fn multibot_mentions_multi_bot_thread_no_mention() {
+        assert!(!should_process_user_message(
+            AllowUsers::MultibotMentions,
+            false,          // is_mentioned
+            true,           // in_thread
+            true,           // involved
+            true,           // other_bot_present ← another bot posted
+        ));
+    }
+
+    /// GIVEN: multibot-mentions mode, multi-bot thread
+    /// WHEN:  human sends message WITH @mention
+    /// THEN:  bot responds (explicit @mention always works)
+    #[test]
+    fn multibot_mentions_multi_bot_thread_with_mention() {
+        assert!(should_process_user_message(
+            AllowUsers::MultibotMentions,
+            true,           // is_mentioned
+            true,           // in_thread
+            true,           // involved
+            true,           // other_bot_present
+        ));
+    }
+
+    /// GIVEN: multibot-mentions mode, not in a thread (main channel)
+    /// WHEN:  human sends message without @mention
+    /// THEN:  bot does NOT respond (main channel always requires @mention)
+    #[test]
+    fn multibot_mentions_main_channel_no_mention() {
+        assert!(!should_process_user_message(
+            AllowUsers::MultibotMentions,
+            false,          // is_mentioned
+            false,          // in_thread (main channel)
+            false,          // involved
+            false,          // other_bot_present
+        ));
+    }
+
+    /// GIVEN: multibot-mentions mode, in thread but bot is NOT involved
+    /// WHEN:  human sends message without @mention
+    /// THEN:  bot does NOT respond (not participating in this thread)
+    #[test]
+    fn multibot_mentions_not_involved() {
+        assert!(!should_process_user_message(
+            AllowUsers::MultibotMentions,
+            false,          // is_mentioned
+            true,           // in_thread
+            false,          // involved ← bot hasn't posted here
+            false,          // other_bot_present
+        ));
+    }
+
+    /// GIVEN: involved mode, multi-bot thread
+    /// WHEN:  human sends message without @mention
+    /// THEN:  bot responds (involved mode ignores multi-bot status)
+    #[test]
+    fn involved_mode_ignores_multibot() {
+        assert!(should_process_user_message(
+            AllowUsers::Involved,
+            false,          // is_mentioned
+            true,           // in_thread
+            true,           // involved
+            true,           // other_bot_present ← ignored in involved mode
+        ));
+    }
+
+    /// GIVEN: mentions mode
+    /// WHEN:  human sends message without @mention (even in own thread)
+    /// THEN:  bot does NOT respond (always requires @mention)
+    #[test]
+    fn mentions_mode_always_requires_mention() {
+        assert!(!should_process_user_message(
+            AllowUsers::Mentions,
+            false,          // is_mentioned
+            true,           // in_thread
+            true,           // involved
+            false,          // other_bot_present
+        ));
+    }
+
+    /// After soft limit fires once (n==20), subsequent bot messages still return
+    /// SoftLimit but with n>20. The caller warns only when n==max (exact hit),
+    /// preventing warning messages from ping-ponging between bots.
+    #[test]
+    fn soft_limit_warn_once_semantics() {
+        let mut t = BotTurnTracker::new(20);
+        for _ in 0..19 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        }
+        // n==20: exact hit — caller should send warning
+        assert_eq!(t.on_bot_message("t1"), TurnResult::SoftLimit(20));
+        // n==21: past limit — caller should silently return (no warning)
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Throttled);
+        // n==22: still past — still silent
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Throttled);
+    }
+
+    /// Hard limit also carries count for warn-once semantics.
+    #[test]
+    fn hard_limit_warn_once_semantics() {
+        let mut t = BotTurnTracker::new(HARD_BOT_TURN_LIMIT + 1); // soft > hard so hard fires first
+        for _ in 0..HARD_BOT_TURN_LIMIT - 1 {
+            assert_eq!(t.on_bot_message("t1"), TurnResult::Ok);
+        }
+        // Exact hit — warn
+        assert_eq!(t.on_bot_message("t1"), TurnResult::HardLimit);
+        // Past — silent
+        assert_eq!(t.on_bot_message("t1"), TurnResult::Stopped);
     }
 }
