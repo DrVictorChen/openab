@@ -17,7 +17,6 @@ use serenity::builder::{
     CreateSelectMenuKind,
     CreateSelectMenuOption,
     CreateThread,
-    EditMessage,
 };
 use serenity::http::Http;
 use serenity::model::application::{ComponentInteractionDataKind, Interaction};
