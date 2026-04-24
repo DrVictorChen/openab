@@ -13,9 +13,11 @@ allow_host_shell = false
 
 [agent]
 command = "/Users/weiming/.nvm/versions/node/v24.13.0/bin/npx"
-# `-c model=...` 顯式指定 model，覆寫 codex-acp wrapper 的預設（會降到 gpt-5.4）。
-# 顯式寫在這裡的好處：不依賴 ~/.codex/config.toml 全域；改全域測別的模型時 bot 不跟動。
-args = ["-y", "@zed-industries/codex-acp", "-c", "model=\"gpt-5.5\""]
+# 不顯式指定 model — codex-acp wrapper 會選當前支援的最高版（當下是 gpt-5.4）。
+# 試過 `-c model="gpt-5.5"`：args 有傳進去，但 wrapper 內部白名單不認、
+# 3 分鐘後靜默 fallback 到 gpt-5.4 並噴錯給使用者。撤回後 bot 恢復正常。
+# 未來等 wrapper 支援 gpt-5.5 就會自動跟上，不需改這裡。
+args = ["-y", "@zed-industries/codex-acp"]
 working_dir = "${AGENT_WORKDIR}"
 
 [pool]
