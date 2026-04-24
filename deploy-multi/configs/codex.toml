@@ -13,11 +13,10 @@ allow_host_shell = false
 
 [agent]
 command = "/Users/weiming/.nvm/versions/node/v24.13.0/bin/npx"
-# 不顯式指定 model — codex-acp wrapper 會選當前支援的最高版（當下是 gpt-5.4）。
-# 試過 `-c model="gpt-5.5"`：args 有傳進去，但 wrapper 內部白名單不認、
-# 3 分鐘後靜默 fallback 到 gpt-5.4 並噴錯給使用者。撤回後 bot 恢復正常。
-# 未來等 wrapper 支援 gpt-5.5 就會自動跟上，不需改這裡。
-args = ["-y", "@zed-industries/codex-acp"]
+# 鎖 0.12.0（2026-04-24 剛發佈）+ 試 gpt-5.5。
+# 背景：0.11.1 會把 gpt-5.5 靜默 fallback 到 gpt-5.4 並噴錯；0.12.0 情況未驗。
+# Rollback 路徑：把版本號拔掉改回 `@zed-industries/codex-acp`，並刪 `-c model=...` 那段。
+args = ["-y", "@zed-industries/codex-acp@0.12.0", "-c", "model=\"gpt-5.5\""]
 working_dir = "${AGENT_WORKDIR}"
 
 [pool]
