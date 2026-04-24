@@ -1,19 +1,21 @@
 [discord]
 bot_token = "${DISCORD_TOKEN_CODEX}"
-allowed_channels = ["${CHANNEL_CODEX}"]
-allowed_users = ["${ALLOWED_HUMAN_VICTOR}"]
+allowed_channels = ["${CHANNEL_CODEX}", "1496033828727296050", "1496033852416593940"]
+allowed_users = ["${ALLOWED_HUMAN_VICTOR}", "${TRIGGER_BOT_JARVIS}", "1490979500912283718", "1490980287721504839", "1490920576787681280", "1491111270835945543"]
 allow_bot_messages = "mentions"
-trusted_bot_ids = ["${TRIGGER_BOT_JARVIS}"]
+trusted_bot_ids = ["1483499795959255221", "1490979500912283718", "1490980287721504839", "1490920576787681280", "1491111270835945543"]
 memory_paths = [
   "/Users/weiming/.openclaw/workspace/MEMORY.md",
   "/Users/weiming/.openclaw/workspace/memory/",
 ]
 inject_capabilities = true
-allow_host_shell = true
+allow_host_shell = false
 
 [agent]
 command = "/Users/weiming/.nvm/versions/node/v24.13.0/bin/npx"
-args = ["-y", "@zed-industries/codex-acp"]
+# `-c model=...` 顯式指定 model，覆寫 codex-acp wrapper 的預設（會降到 gpt-5.4）。
+# 顯式寫在這裡的好處：不依賴 ~/.codex/config.toml 全域；改全域測別的模型時 bot 不跟動。
+args = ["-y", "@zed-industries/codex-acp", "-c", "model=\"gpt-5.5\""]
 working_dir = "${AGENT_WORKDIR}"
 
 [pool]
