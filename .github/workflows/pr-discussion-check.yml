@@ -10,6 +10,7 @@ concurrency:
 
 jobs:
   check:
+    if: github.repository == 'openabdev/openab'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write

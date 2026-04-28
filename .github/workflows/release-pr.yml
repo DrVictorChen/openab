@@ -19,6 +19,7 @@ on:
 
 jobs:
   create-release-pr:
+    if: github.repository == 'openabdev/openab'
     runs-on: ubuntu-latest
     permissions:
       contents: write

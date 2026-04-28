@@ -10,6 +10,7 @@ on:
         type: number
 jobs:
   add-label:
+    if: github.repository == 'openabdev/openab'
     runs-on: ubuntu-latest
     permissions:
       issues: write

@@ -11,7 +11,12 @@ on:
 
 jobs:
   check-pending:
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event.issue.pull_request != null || github.event.pull_request != null
+    if: >-
+      github.repository == 'openabdev/openab'
+      && (github.event_name == 'workflow_dispatch'
+          || github.event_name == 'schedule'
+          || github.event.issue.pull_request != null
+          || github.event.pull_request != null)
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
