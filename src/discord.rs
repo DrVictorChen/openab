@@ -271,6 +271,76 @@ impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
         let bot_id = ctx.cache.current_user().id;
 
+        // ==========================================================
+        // Channel allowlist check FIRST — before any side-effects,
+        // counter increments, or replies.
+        //
+        // Previously, multibot-cache writes and bot-turn counting ran
+        // ahead of the channel filter. That meant a trusted bot posting
+        // in a non-allowed channel would (a) pollute multibot caches,
+        // (b) increment per-channel bot-turn counters, and (c) eventually
+        // trip the soft/hard turn-limit branch which posts a reply
+        // *into the unauthorized channel*. With N bots watching, every
+        // one of them would chime in with "Bot turn limit reached" in a
+        // channel that should have been silently ignored. (ALL-19)
+        // ==========================================================
+        let channel_id = msg.channel_id.get();
+        let in_allowed_channel =
+            self.allow_all_channels || self.allowed_channels.contains(&channel_id);
+
+        // Threads of allowed channels are also allowed. Resolve the parent
+        // via HTTP only when we don't already have a direct allowlist hit.
+        let (in_thread, bot_owns_thread) = if !in_allowed_channel {
+            match msg.channel_id.to_channel(&ctx.http).await {
+                Ok(serenity::model::channel::Channel::Guild(gc)) => {
+                    let parent_allowed = self.allow_all_channels || gc
+                        .parent_id
+                        .is_some_and(|pid| self.allowed_channels.contains(&pid.get()));
+                    let owned = gc.owner_id.is_some_and(|oid| oid == bot_id);
+                    tracing::debug!(
+                        channel_id = %msg.channel_id,
+                        parent_id = ?gc.parent_id,
+                        owner_id = ?gc.owner_id,
+                        parent_allowed,
+                        bot_owns = owned,
+                        "thread check"
+                    );
+                    (parent_allowed, owned)
+                }
+                Ok(other) => {
+                    tracing::debug!(channel_id = %msg.channel_id, kind = ?other, "not a guild channel");
+                    (false, false)
+                }
+                Err(e) => {
+                    tracing::debug!(channel_id = %msg.channel_id, error = %e, "to_channel failed");
+                    (false, false)
+                }
+            }
+        } else {
+            (false, false)
+        };
+
+        if !channel_is_authorized(in_allowed_channel, in_thread) {
+            // Emit a single observable WARN when a bot message is dropped
+            // here — this is the symptom ops needs to spot a misconfigured
+            // trusted bot fanning into the wrong channel. Human messages
+            // are dropped silently to avoid log spam in unrelated channels.
+            if msg.author.bot && msg.author.id != bot_id {
+                tracing::warn!(
+                    channel_id = %msg.channel_id,
+                    bot_id = %msg.author.id,
+                    trusted = self.trusted_bot_ids.contains(&msg.author.id.get()),
+                    "message dropped: channel_not_allowed"
+                );
+            }
+            return;
+        }
+
+        // ==========================================================
+        // From here on, the channel is authorized — safe to update
+        // shared state and (eventually) reply.
+        // ==========================================================
+
         // Early multibot detection: cache that another bot is present.
         // Runs before self-check and bot gating so we always detect other bots. (#481)
         if msg.author.bot && msg.author.id != bot_id {
@@ -326,10 +396,6 @@ impl EventHandler for Handler {
             Arc::new(DiscordAdapter::new(ctx.http.clone()))
         }).clone();
 
-        let channel_id = msg.channel_id.get();
-        let in_allowed_channel =
-            self.allow_all_channels || self.allowed_channels.contains(&channel_id);
-
         let is_mentioned = msg.mentions_user_id(bot_id)
             || msg.content.contains(&format!("<@{}>", bot_id));
 
@@ -383,41 +449,8 @@ impl EventHandler for Handler {
             }
         }
 
-        // Thread detection: check if the message is in a thread whose parent
-        // is an allowed channel, and whether the bot owns that thread.
-        let (in_thread, bot_owns_thread) = if !in_allowed_channel {
-            match msg.channel_id.to_channel(&ctx.http).await {
-                Ok(serenity::model::channel::Channel::Guild(gc)) => {
-                    let parent_allowed = self.allow_all_channels || gc
-                        .parent_id
-                        .is_some_and(|pid| self.allowed_channels.contains(&pid.get()));
-                    let owned = gc.owner_id.is_some_and(|oid| oid == bot_id);
-                    tracing::debug!(
-                        channel_id = %msg.channel_id,
-                        parent_id = ?gc.parent_id,
-                        owner_id = ?gc.owner_id,
-                        parent_allowed,
-                        bot_owns = owned,
-                        "thread check"
-                    );
-                    (parent_allowed, owned)
-                }
-                Ok(other) => {
-                    tracing::debug!(channel_id = %msg.channel_id, kind = ?other, "not a guild channel");
-                    (false, false)
-                }
-                Err(e) => {
-                    tracing::debug!(channel_id = %msg.channel_id, error = %e, "to_channel failed");
-                    (false, false)
-                }
-            }
-        } else {
-            (false, false)
-        };
-
-        if !in_allowed_channel && !in_thread {
-            return;
-        }
+        // (Channel allowlist + thread parent check already happened at the
+        // top of the handler — see the comment block there for rationale.)
 
         // User message gating (mirrors Slack's AllowUsers logic).
         // Mentions: always require @mention, even in bot's own threads.
@@ -1002,6 +1035,21 @@ fn should_process_user_message(
     }
 }
 
+/// Channel-level allowlist gate.
+///
+/// Returns `true` iff a message from this channel should be processed at all.
+/// `in_allowed_channel` should already factor in `allow_all_channels` at the
+/// call site (i.e. it's `true` when the channel is directly authorized or
+/// when the deployment runs without an allowlist).
+///
+/// This is the authoritative gate — `trusted_bot_ids`, `allow_bot_messages`,
+/// and per-thread bot-turn counters all run *after* this returns `true`. A
+/// trusted bot posting in a non-allowed channel must be dropped here, before
+/// any reply or counter mutation can happen. (ALL-19)
+fn channel_is_authorized(in_allowed_channel: bool, in_thread_of_allowed: bool) -> bool {
+    in_allowed_channel || in_thread_of_allowed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,6 +1333,43 @@ mod tests {
         assert_eq!(t.on_bot_message("t1"), TurnResult::Throttled);
         // n==22: still past — still silent
         assert_eq!(t.on_bot_message("t1"), TurnResult::Throttled);
+    }
+
+    // --- channel_is_authorized tests (ALL-19) ---
+    //
+    // Regression: trusted bots used to bypass `allowed_channels` because the
+    // bot-turn counter ran before the channel filter. The fix makes channel
+    // authorization the *first* check, with no special case for trusted bots.
+    // These tests lock in the new contract.
+
+    /// GIVEN: channel directly in allowed_channels
+    /// THEN:  authorized — trusted-bot status is irrelevant here.
+    #[test]
+    fn channel_authorized_in_allowlist() {
+        assert!(channel_is_authorized(/*in_allowed*/ true, /*in_thread*/ false));
+    }
+
+    /// GIVEN: channel NOT in allowed_channels, not in a thread either
+    /// THEN:  not authorized — drop the message before any side-effects.
+    /// This is the exact ALL-19 scenario: trusted bot posting in #crypto-rolling.
+    #[test]
+    fn channel_unauthorized_when_outside_allowlist() {
+        assert!(!channel_is_authorized(false, false));
+    }
+
+    /// GIVEN: thread whose parent is in allowed_channels
+    /// THEN:  authorized — threads inherit authorization from their parent.
+    #[test]
+    fn channel_authorized_via_allowed_parent_thread() {
+        assert!(channel_is_authorized(false, true));
+    }
+
+    /// GIVEN: allow_all_channels = true (rolled into in_allowed_channel by caller)
+    /// THEN:  authorized regardless of thread parentage.
+    #[test]
+    fn channel_authorized_when_allow_all() {
+        assert!(channel_is_authorized(true, false));
+        assert!(channel_is_authorized(true, true));
     }
 
     /// Hard limit also carries count for warn-once semantics.
