@@ -132,6 +132,10 @@ trusted_bot_ids = ["123456789012345678"]  # only this bot's messages pass throug
 
 Empty (default) = any bot can pass through (subject to the mode check).
 
+> **Note (since the channel-allowlist precedence fix in [ALL-19](https://github.com/openabdev/openab/issues/19), released 2026-04-29):** `trusted_bot_ids` only relaxes the bot-vs-user check — it does **not** bypass `allowed_channels`. A trusted bot's message in a non-allowlisted channel will still be dropped (and logged as `message dropped: channel_not_allowed`). If you want a trusted bot to be heard in a given channel, add that channel ID to `allowed_channels` explicitly.
+>
+> This is a breaking change for "main bot + N specialist bots" topologies that previously relied on `trusted_bot_ids` short-circuiting the channel filter — those deployments must now list every routing channel in each specialist bot's `allowed_channels`.
+
 ---
 
 ## @Mention Behavior

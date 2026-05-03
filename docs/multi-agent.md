@@ -125,3 +125,5 @@ trusted_bot_ids = ["123456789012345678"]  # only this bot's messages pass throug
 ```
 
 When `trusted_bot_ids` is empty (default), any bot can pass through (subject to the mode check). When set, only listed bots are accepted — all others are silently ignored.
+
+> **Channel allowlist runs first (since [ALL-19](https://github.com/openabdev/openab/issues/19), 2026-04-29).** `trusted_bot_ids` does not let a bot bypass `allowed_channels` — if the channel is not in the allowlist, the message is dropped before the trusted-bot check ever runs. For multi-bot deployments where one main bot fans out to several specialist bots, every specialist's `allowed_channels` must list every channel where it should respond. Previously trusted bots short-circuited the filter, which let a stray broadcast in an unrelated channel trigger every specialist at once and burn through the soft turn limit (20/20). Listing channels explicitly is now mandatory.
